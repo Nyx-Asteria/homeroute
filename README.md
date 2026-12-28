@@ -130,3 +130,24 @@ java -cp .local/avc-test ev.homeroutes.AvcTest
 ARM hook tests require Unicorn and the local build artifacts. Native delta-applier tests additionally use `EHR_APPLY_HOST`, pointing to a host build of `native/apply.c`; the Android executable is cross-compiled by the builder. The retained inventory helper is `tools/inspect.sh`, not the map package.
 
 Before deployment approval: verify actual secondary-phone negotiation, decoded pixels under the stock fade, main CarPlay and audio coexistence, disconnect/reconnect and Home lifecycle, camera priority, sustained load, and NEMESIS install/uninstall recovery without disturbing other packages. These are separate gates, not consequences of compilation.
+
+## Troubleshooting issues
+
+If you encounter issues, you have two main ways of troubleshooting:
+
+1. A snapshot right after the issue occurs
+2. A long running log
+
+### Snapshot
+
+You can either use the logs within nemesis or use [hmg_diag](https://www.github.com/distantsoil/hmg_diag)
+If an issue occurs, take a note of the time it occurs and plug the hmg_diag USB stick in, tap ok and allow it to gather logs. 
+
+### Long Running Log
+
+* Download [hmg_logger](https://www.github.com/distantsoil/hmg_logger) and apply to a suitable USB stick
+* At the start of your drive, plug the USB stick in and tap ok
+* When the issue occurs, note the time, take a mental note and wait two minutes before unplugging the log.
+
+In both cases the log bundles can be uploaded and sent as an issue. Note that the log bundles contain location data and other data you may not wish to share publicly. 
+Apple logs are short lived, and wrap quickly so the long running log is always preferred in a reproducible fault case 
