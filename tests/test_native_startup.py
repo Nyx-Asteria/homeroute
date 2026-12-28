@@ -4,8 +4,10 @@ Uses existing NDK/Unicorn and private ELF export metadata, with syscall doubles
 for listener races; never executes OEM transport/security routines.
 HOMEROUTES_STOCK may override the local stock path.
 """
+import io
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -655,9 +657,59 @@ EXPORT int ehr_test_receive(int stop_first) {
         self._exercise_screen_callbacks()
 
     def test_family_b_display_delivers_frames_to_native_renderer(self):
-        self._exercise_screen_callbacks(family_b=True)
+        from tests.test_codec import DecoderMachine
+        from tests.test_lifecycle import jdk_tool
 
-    def _exercise_screen_callbacks(self, family_b=False):
+        # Feed an independently encoded frame at Home's full map resolution.
+        encoded = subprocess.check_output([
+            'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'smptebars=size=832x720:rate=15',
+            '-frames:v', '1', '-an', '-c:v', 'libx264', '-profile:v', 'baseline',
+            '-pix_fmt', 'yuv420p', '-x264-params', 'threads=1:keyint=1:bframes=0',
+            '-f', 'h264', 'pipe:1'], timeout=10)
+        reference = subprocess.check_output([
+            'ffmpeg', '-v', 'error', '-f', 'h264', '-i', 'pipe:0', '-frames:v', '1',
+            '-f', 'rawvideo', '-pix_fmt', 'yuv420p', 'pipe:1'], input=encoded, timeout=10)
+        units = re.split(b'\x00\x00\x00?\x01', encoded)[1:]
+        sps, pps, idr = [unit for unit in units if unit[0] & 31 in (7, 8, 5)]
+        header = b'\0\0\0\1' + sps + b'\0\0\0\1' + pps
+        record = (b'\1' + sps[1:4] + b'\xff\xe1' + struct.pack('>H', len(sps)) + sps
+                  + b'\1' + struct.pack('>H', len(pps)) + pps)
+        self.assertLessEqual(len(header), 64)
+        self.assertLess(len(idr), 65536)
+        frames = self._exercise_screen_callbacks((record, header, struct.pack('>I', len(idr)) + idr))
+
+        with tempfile.TemporaryDirectory() as classes:
+            subprocess.run([jdk_tool('javac'), '--release', '8', '-d', classes,
+                            ROOT / 'native/java/ev/homeroutes/Avc.java', ROOT / 'tests/FrameReplay.java'],
+                           check=True, timeout=20)
+            converted = io.BytesIO(subprocess.check_output(
+                [jdk_tool('java'), '-cp', classes, 'ev.homeroutes.FrameReplay'],
+                input=frames, timeout=10))
+
+        decoder = DecoderMachine()
+        scratch = decoder.allocate(len(encoded) + 16)
+        for width in (4, 2):
+            with self.subTest(nal_bytes=width):
+                handle = decoder.call('hr_decoder_create', 832, 720)
+                self.assertNotEqual(handle, 0)
+                try:
+                    for is_picture in (False, True):
+                        size, = struct.unpack('>I', converted.read(4))
+                        self.assertLessEqual(size, len(encoded) + 16)
+                        packet = converted.read(size)
+                        self.assertEqual(len(packet), size)
+                        decoder.uc.mem_write(scratch, packet)
+                        status = decoder.call('hr_decoder_decode', handle, scratch, size, OBJECT)
+                        self.assertEqual(status, int(is_picture))
+                    w, h, pixels = decoder.picture()
+                    self.assertEqual((w, h), (832, 720))
+                    self.assertTrue(pixels == reference, 'Decoded Home pixels differ from FFmpeg')
+                finally:
+                    decoder.call('hr_decoder_destroy', handle)
+        self.assertEqual(converted.read(), b'')
+
+    def _exercise_screen_callbacks(self, sample=None):
+        family_b = sample is not None
         owner, inner, other = OBJECT + 0xc00, OBJECT + 0x1400, OBJECT + 0x1500
         libraries = family_b_libraries() if family_b else self.libraries
         listener = ListenerLifecycle(self.image, libraries, owner=owner, renderer=True)
@@ -700,19 +752,44 @@ EXPORT int ehr_test_receive(int stop_first) {
         else:
             m.put(listener.outer + 0x2f0, inner)
         config, packet = OBJECT + 0x1600, OBJECT + 0x1700
-        header = bytes.fromhex('00000001 6742001ff40680b720 00000001 68ce3c80')
-        payload = bytes.fromhex('00000002 6522')
+        frames = bytearray()
+        if family_b:
+            record, header, payload = sample
+            packet = 0x40000000
+            m.uc.mem_map(packet, 0x11000)
+        else:
+            header = bytes.fromhex('00000001 6742001ff40680b720 00000001 68ce3c80')
+            payload = bytes.fromhex('00000002 6522')
+        nal_bytes = 4
         m.uc.mem_write(packet, payload)
-        for screen, address in ((inner, config), (other, config + 0x40)):
-            m.uc.mem_write(address, header)
-            m.put(screen + 12, address, len(header), 0, 4)
-            if not family_b:
-                m.put(screen + 8, 1)
-                m.put(screen + 28, 832, 720)
-            else:
-                if screen == other:
-                    listener.call(entry('SetDelegateContext'), screen, 1)
+        if family_b:
+            # Run both stock format converters, not a pre-filled ScreenStream.
+            _, helpers, lib = libraries['libCarPlayCoreUtils.so']
+            m.map_image(lib.data, helpers)
+            convert = helpers + lib.symbol('H264ConvertAVCCtoAnnexBHeader')
+            allocations = iter((config, config + 0x40))
+            def allocate(cpu):
+                self.assertEqual(cpu.get(0), len(header))
+                cpu.external_return(next(allocations))
+            def copy(cpu):
+                dst, src, size = cpu.get(0), cpu.get(1), cpu.get(2)
+                cpu.uc.mem_write(dst, bytes(cpu.uc.mem_read(src, size)))
+                cpu.external_return(dst)
+            listener.externals.update({
+                base + 0x13970: lambda cpu: cpu.uc.reg_write(UC_ARM_REG_PC, convert),
+                base + 0x1397c: allocate,
+                base + 0x13934: lambda cpu: cpu.external_return(listener.free()),
+                helpers + 0xea60: copy,
+            })
+            avcc = OBJECT + 0x1800
+            m.uc.mem_write(avcc, record)
+            listener.call(entry('SetDelegateContext'), other, 1)
+            for screen in (inner, other):
                 listener.call(entry('SetWidthHeight'), screen, 832, 720)
+        else:
+            for screen, address in ((inner, config), (other, config + 0x40)):
+                m.uc.mem_write(address, header)
+                m.put(screen + 8, 1, address, len(header), 0, 4, 832, 720)
 
         token = 0x123456789abcdef0
         calls, completed, buffers = [], [], {}
@@ -744,8 +821,15 @@ EXPORT int ehr_test_receive(int stop_first) {
             # Header in r3; the final jlong is 8-byte aligned after five stack words.
             data, nal, width, height, first, session = struct.unpack('<5I4xQ', m.uc.mem_read(m.get(13), 32))
             self.assertEqual(buffers[m.get(3)], (config, len(header)))
+            self.assertEqual(m.uc.mem_read(config, len(header)), header)
             self.assertEqual(buffers[data], (packet, len(payload)))
-            self.assertEqual((nal, width, height), (4, 832, 720))
+            self.assertEqual((nal, width, height), (nal_bytes, 832, 720))
+            if family_b and first:
+                frames.append(nal)
+                for ref in (m.get(3), data):
+                    address, length = buffers[ref]
+                    frames.extend(struct.pack('>I', length))
+                    frames.extend(m.uc.mem_read(address, length))
             calls.append(('frame', first, session))
             return 0
 
@@ -773,6 +857,8 @@ EXPORT int ehr_test_receive(int stop_first) {
         if family_b:
             self.assertEqual(listener.call(session_start, listener.outer, 1), 0)
             self.assertEqual(m.words(listener.outer + 0x2f0, 1), (inner,))
+            self.assertEqual(process(inner), rejected)
+            self.assertEqual(listener.call(entry('SetAVCC'), inner, avcc, len(record)), 0)
         else:
             self.assertEqual(listener.call(start, inner), 0)
         self.assertEqual(process(inner), 0)
@@ -785,6 +871,21 @@ EXPORT int ehr_test_receive(int stop_first) {
         self.assertEqual(calls, expected)
 
         if family_b:
+            # A truncated replacement must leave the current decoder configuration usable.
+            self.assertNotEqual(listener.call(entry('SetAVCC'), inner, avcc, len(record) - 1), 0)
+            self.assertNotIn(config, listener.freed)
+            self.assertEqual(process(inner), 0)
+            expected.append(('frame', 0, token))
+            nal_bytes = 2
+            payload = payload[2:]
+            m.uc.mem_write(packet, payload)
+            m.uc.mem_write(avcc + 4, b'\xfd')
+            self.assertEqual(listener.call(entry('SetAVCC'), inner, avcc, len(record)), 0)
+            self.assertEqual(listener.freed.count(config), 1)
+            config += 0x40
+            self.assertEqual(process(inner), 0)
+            expected.append(('frame', 1, token))
+            self.assertEqual(calls, expected)
             for who, kind, handled in ((owner, 110, False), (other, 111, False), (owner, 111, True)):
                 m.set(13, STACK)
                 m.set(5, who)
@@ -812,6 +913,7 @@ EXPORT int ehr_test_receive(int stop_first) {
         self.assertEqual(listener.freed.count(config), 1)
         self.assertEqual(calls, expected + [('stopped', token)])
         self.assertEqual(listener.properties['sys.ehr.status'], 'loaded')
+        return frames
 
     def test_explicit_stop_only_consumes_the_matching_registration(self):
         owner, unrelated = OBJECT + 0xc00, OBJECT + 0xc04
