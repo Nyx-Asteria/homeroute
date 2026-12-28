@@ -2,6 +2,11 @@ name: Nyx HomeRoute ccNC test package
 
 on:
   workflow_dispatch:
+  push:
+    branches: [stable]
+    paths:
+      - .github/workflows/nyx-test-package.yml
+      - tools/test-build/**
   repository_dispatch:
     types: [build-homeroute-test]
   schedule:
@@ -17,7 +22,7 @@ concurrency:
 
 jobs:
   resolve:
-    if: github.repository == 'Nyx-Asteria/homeroute' && (github.event_name != 'schedule' || vars.AUTO_BUILD == 'true')
+    if: github.repository == 'Nyx-Asteria/homeroute' && (github.event_name != 'schedule' || vars.AUTO_BUILD != 'false')
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -69,27 +74,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Retrieve and validate authorized receiver inputs
-        env:
-          INPUT_URL: ${{ secrets.HOMEROUTE_INPUTS_URL }}
-          INPUT_REPOSITORY: ${{ vars.HOMEROUTE_INPUT_REPOSITORY }}
-          INPUT_TAG: ${{ vars.HOMEROUTE_INPUT_TAG }}
-          GH_TOKEN: ${{ secrets.HOMEROUTE_INPUT_TOKEN }}
-          INPUT_SHA: ${{ vars.HOMEROUTE_INPUTS_SHA256 }}
+      - name: Download and verify pinned NEMESIS Store baseline
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $archive = Join-Path $env:RUNNER_TEMP 'homeroute-inputs.zip'
-          if (-not $env:INPUT_SHA) { throw 'Set HOMEROUTE_INPUTS_SHA256 repository variable.' }
-          if ($env:INPUT_URL) {
-            try { Invoke-WebRequest -Uri $env:INPUT_URL -OutFile $archive } catch { throw 'Private input URL download failed.' }
-          } elseif ($env:INPUT_REPOSITORY -and $env:INPUT_TAG -and $env:GH_TOKEN) {
-            gh release download $env:INPUT_TAG --repo $env:INPUT_REPOSITORY --pattern 'homeroute-inputs.zip' --output $archive
-            if ($LASTEXITCODE -ne 0) { throw 'Private input release download failed.' }
-          } else { throw 'Configure the private input ZIP URL or repository/tag/read token.' }
-          python tools/test-build/prepare-inputs.py $archive (Join-Path $env:RUNNER_TEMP 'homeroute-inputs') $env:INPUT_SHA
-          if ($LASTEXITCODE -ne 0) { throw 'Input verification failed; do not override the receiver guard.' }
-          Remove-Item $archive -Force
+          $archive = Join-Path $env:RUNNER_TEMP 'homeroute-1.0.0.zip'
+          Invoke-WebRequest -Uri 'https://portal.xwtk.cloud/nemesis/v1/store/download/homeroute/1.0.0' -UserAgent 'NEMESIS/1.18.0' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ec1ea61a084b3c50eb62e57ace7906918f5754cfd7899de0d4e41514365aacce') { throw 'Pinned public HomeRoute package SHA-256 mismatch.' }
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -118,8 +109,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Porter toolchain preparation failed.' }
           & java -jar "$bak/baksmali.jar" --version
           if ($LASTEXITCODE -ne 0) { throw 'baksmali CLI validation failed.' }
-          New-Item -ItemType Directory -Path "$env:TEMP/jdkdl" -Force | Out-Null
-          Copy-Item "$env:ANDROID_HOME/build-tools/35.0.0/lib/d8.jar" "$env:TEMP/jdkdl/r8.jar"
           $ffmpeg = Join-Path $env:RUNNER_TEMP 'ffmpeg-6.1.7.tar.xz'
           Invoke-WebRequest -Uri 'https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz' -OutFile $ffmpeg
           if ((Get-FileHash $ffmpeg -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08') { throw 'FFmpeg source hash mismatch.' }
@@ -129,8 +118,6 @@ jobs:
           }
           $make = (Get-Command make.exe -ErrorAction Stop).Source
           "HOMEROUTE_MAKE=$make" >> $env:GITHUB_ENV
-          python -m pip install unicorn==2.1.4
-          if ($LASTEXITCODE -ne 0) { throw 'Unicorn test dependency failed.' }
       - name: Run host widget and lifecycle regression tests
         working-directory: source
         shell: pwsh
@@ -157,20 +144,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Companion APK build failed.' }
             Remove-Item $key -Force
             Remove-Item Env:HOMEROUTE_WIDGET_STORE_PASS,Env:HOMEROUTE_WIDGET_KEY_PASS
-            $inputs = Join-Path $env:RUNNER_TEMP 'homeroute-inputs'
-            New-Item -ItemType Directory -Path '.local/car' -Force | Out-Null
-            Copy-Item "$inputs/receiver/*" '.local/car/' -Force
             $ndk = Join-Path $env:ANDROID_HOME 'ndk/21.4.7075529/toolchains/llvm/prebuilt/windows-x86_64'
             $version = "1.0.2.$(1000 + [int]$env:GITHUB_RUN_NUMBER)"
-            python tools/build.py --stock "$inputs/stock" --receiver '.local/car' --sdk $env:ANDROID_HOME --ndk $ndk --bak "$env:RUNNER_TEMP/bak" --ffmpeg-archive "$env:RUNNER_TEMP/ffmpeg-6.1.7.tar.xz" --ccnc-apk dist/homeroute-ccnc-widget.apk --ccnc-version $version
-            if ($LASTEXITCODE -ne 0) { throw 'Native build or Porter compatibility check failed.' }
-            # Point upstream gate tests at the actual generated variant rather than the stock descriptor.
-            Copy-Item package/NEMESIS.data "$env:RUNNER_TEMP/stock-NEMESIS.data"
-            try {
-              Copy-Item .local/build/package/NEMESIS.data package/NEMESIS.data -Force
-              python -m unittest tests.test_gates tests.test_patch.PatchTests tests.test_finalize_hook
-              if ($LASTEXITCODE -ne 0) { throw 'Native gate/finalization checks failed.' }
-            } finally { Copy-Item "$env:RUNNER_TEMP/stock-NEMESIS.data" package/NEMESIS.data -Force }
+            python ../tools/test-build/build-release.py --source . --baseline "$env:RUNNER_TEMP/homeroute-1.0.0.zip" --sdk $env:ANDROID_HOME --ndk $ndk --bak "$env:RUNNER_TEMP/bak" --ffmpeg "$env:RUNNER_TEMP/ffmpeg-6.1.7.tar.xz" --widget dist/homeroute-ccnc-widget.apk --nemesis ../hmg_nemesis --version $version
+            if ($LASTEXITCODE -ne 0) { throw 'Release-derived native/Porter test build failed.' }
             Remove-Item dist/homeroute-ccnc-widget.apk
             git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
             Get-ChildItem dist -File | Where-Object { $_.Name -match '\.(zip|apk)$' } | ForEach-Object {

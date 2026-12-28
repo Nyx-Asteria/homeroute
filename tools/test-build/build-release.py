@@ -1,0 +1,172 @@
+"""Assemble a ccNC test package from a pinned, released HomeRoute patch pack.
+
+Only the unchanged OEM-target deltas and fingerprints come from the binary
+release. The native shim, delta applier, FFmpeg decoder (incl. relink materials),
+injected Java classes and signed widget are built from the feature sources.
+No original firmware is extracted, regenerated, or required.
+"""
+from __future__ import annotations
+import argparse
+import configparser
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import zipfile
+
+BASELINE_SHA = "ec1ea61a084b3c50eb62e57ace7906918f5754cfd7899de0d4e41514365aacce"
+INPUTS = (b"core|ee821de523634a17725305b964b5b3f7|9af54b8e506a67f4756e462c24e835e7\n"
+          b"utils|1d5d95d4e71bc82974b16817ab5e8a39|63a5f0d1a8fbf444ddf01397d48fd6ec\n")
+# Fail closed if the selected feature branch changes any native patch/gate ABI.
+SOURCE_SHA = {
+    "native/gates.S": "b6a831be974a00ef01ee16e528909a3ae3cfc9a11e0295aeb56592f9acdddd61",
+    "native/receiver.c": "f224e145634d151910ca4375df3482bb400a2498679832d04cece53b97e3c166",
+    "native/apply.c": "5f8cedd455643f2517c2e68dbc6dc39efa6467e14712b7db2ec15ba8e1fa4910",
+    "tools/native_patch.py": "1e3f7f102a62c3e8e4cb7157633a02829b811e03351031d21f0ff0200d7ef554",
+}
+REUSE = ("files/inputs", "files/core.delta", "files/utils.delta",
+         "files/porter/fp/HKMC_DiPO.zip", "files/porter/fp/HKMC_DiPO.ids",
+         "files/porter/ref/HKMC_DiPO.res")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_delta(data):
+    if len(data) < 20:
+        raise ValueError("Truncated receiver delta")
+    magic, before, after, records = struct.unpack_from("<8sIII", data)
+    if magic != b"EHRD0001" or not 52 <= before <= after <= 8*1024*1024 or records > 1024:
+        raise ValueError("Invalid receiver delta header")
+    pos, end, size = 20, 0, before
+    for _ in range(records):
+        if pos + 8 > len(data):
+            raise ValueError("Truncated receiver delta record")
+        offset, length = struct.unpack_from("<II", data, pos)
+        pos += 8
+        if not length or not end <= offset <= size or offset+length > after or pos+length > len(data):
+            raise ValueError("Invalid delta record")
+        end = offset+length
+        size = max(size, end)
+        pos += length
+    if pos != len(data) or size != after:
+        raise ValueError("Trailing or incomplete receiver delta")
+
+
+def stage_baseline(archive, source, package, old_delta):
+    if digest(archive.read_bytes()) != BASELINE_SHA:
+        raise ValueError("HomeRoute baseline does not match pinned public Store package")
+    for name, expected in SOURCE_SHA.items():
+        if digest((source/name).read_bytes().replace(b"\r\n", b"\n")) != expected:
+            raise ValueError(f"{name} changed; updating receiver deltas requires full firmware-backed validation")
+    with zipfile.ZipFile(archive) as z:
+        meta = configparser.ConfigParser(interpolation=None)
+        meta.read_string(z.read("NEMESIS.data").decode("utf8"))
+        if meta["nemesis"]["id"] != "homeroute" or meta["nemesis"]["package-version"] != "1.0.0":
+            raise ValueError("Wrong Store baseline")
+        if z.read("files/inputs") != INPUTS:
+            raise ValueError("Reviewed receiver input/output fingerprints differ")
+        for kind in ("core", "utils"):
+            check_delta(z.read("files/"+kind+".delta"))
+        for name in REUSE:
+            dst = package/name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(z.read(name))
+        old_delta.parent.mkdir(parents=True, exist_ok=True)
+        old_delta.write_bytes(z.read("files/porter/delta/HKMC_DiPO.delta"))
+    print("Verified pinned Store receiver deltas, stock DiPO fingerprints and unchanged gate sources.", flush=True)
+
+
+def run(source, *args):
+    subprocess.run([str(a) for a in args], cwd=source, check=True)
+
+
+def build(args):
+    root = args.source.resolve()
+    helpers = Path(__file__).resolve().parent
+    sys.path.insert(0, str(root/"tools"))
+    from build import stage_package, stage_ccnc_variant, pinned_access_source
+    from build_widget import verify_widget
+
+    work = root/".local/build"
+    staging = work/"package"
+    work.mkdir(parents=True, exist_ok=True)
+    stage_package(root/"package", staging, root)
+    cert = verify_widget(args.widget, args.sdk)
+    stage_ccnc_variant(staging, cert, args.version)
+    old_delta = work/"released-HKMC_DiPO.delta"
+    stage_baseline(args.baseline, root, staging, old_delta)
+
+    clang = args.ndk/"bin/clang.exe"
+    arm = ["--target=armv7a-linux-androideabi19", "-mthumb", "-Os", "-Wall", "-Wextra", "-Werror", "-fno-stack-protector"]
+    link = ["-Wl,--hash-style=sysv", "-Wl,-z,max-page-size=4096", "-Wl,--no-undefined"]
+    run(root, clang, *arm, "-shared", "-fPIC", "-fvisibility=hidden", *link,
+        root/"native/receiver.c", "-o", staging/"files/libhomeroutes.so", "-llog", "-ldl")
+    run(root, clang, *arm, "-fPIE", "-pie", *link, root/"native/apply.c", "-o", staging/"bin/apply")
+    run(root, sys.executable, root/"tools/build_codec.py", "--ndk", args.ndk,
+        "--output", staging/"files/libhomeroutes_codec.so", "--ffmpeg-archive", args.ffmpeg)
+    run(root, sys.executable, root.parent/"projection.carplay-aa/native/livepatch/strip_gnu_dynamic.py",
+        staging/"files/libhomeroutes.so", staging/"bin/apply")
+
+    android = args.sdk/"platforms/android-30/android.jar"
+    classes, dex, smali, porter = (work/name for name in ("classes", "dex", "smali", "porter"))
+    for directory in (classes, dex, smali, porter):
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir()
+    java = sorted((root/"native/java").rglob("*.java"))
+    pin_source = root/"native/java/ev/homeroutes/CcncAccess.java"
+    pinned = work/"CcncAccess.java"
+    pinned.write_text(pinned_access_source(pin_source, cert), encoding="utf8")
+    java = [pinned if path == pin_source else path for path in java]
+    run(root, "javac", "--release", "8", "-cp", android, "-d", classes, *java)
+    jar = work/"homeroutes.jar"
+    run(root, "jar", "cf", jar, "-C", classes, ".")
+    d8 = args.sdk/"build-tools/35.0.0/lib/d8.jar"
+    run(root, "java", "-cp", d8, "com.android.tools.r8.D8", "--release", "--min-api", "17",
+        "--lib", android, "--output", dex, jar)
+    run(root, "java", "-jar", args.bak/"baksmali.jar", "d", "-a", "17", "-o", smali, dex/"classes.dex")
+    deps = os.pathsep.join(str(p) for p in sorted((args.bak/"jars").glob("*.jar")))
+    run(root, "javac", "--release", "8", "-cp", deps, "-d", porter,
+        *sorted((args.nemesis/"NEMESIS Source/porter/src").rglob("*.java")), helpers/"ReleaseDelta.java")
+    dest = staging/"files/porter/delta/HKMC_DiPO.delta"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    run(root, "java", "-cp", str(porter)+os.pathsep+deps, "porter.ReleaseDelta", old_delta,
+        staging/"files/porter/fp/HKMC_DiPO.zip", smali, dest)
+    (staging/"files/HomeRoute-build-provenance.txt").write_text(
+        "Base: HomeRoute 1.0.0 public NEMESIS Store package (pinned SHA-256 "+BASELINE_SHA+")\n"
+        "Preserved: DiPO stock fingerprints and lifecycle hooks, exact receiver deltas and input/output guards.\n"
+        "Rebuilt: native shim and patch applier, Java classes, FFmpeg codec, signed ccNC APK.\n"
+        "No private firmware available: actual target-port and ARM gate execution tests remain required before claiming compatibility.\n",
+        encoding="utf8", newline="\n")
+    output = root/"dist"/f"homeroute-{args.version}.zip"
+    output.parent.mkdir(exist_ok=True)
+    candidate = work/output.name
+    run(root, sys.executable, args.nemesis/"NEMESIS Source/tools/make_nemesis_package.py", staging, "-o", candidate)
+    with zipfile.ZipFile(args.baseline) as base, zipfile.ZipFile(candidate) as rebuilt:
+        for name in REUSE:
+            if rebuilt.read(name) != base.read(name):
+                raise ValueError(f"Packaged reviewed data changed: {name}")
+        meta = configparser.ConfigParser(interpolation=None)
+        meta.read_string(rebuilt.read("NEMESIS.data").decode("utf8"))
+        if any("Launcher_WP3" in n for n in rebuilt.namelist()) or any(
+                "Launcher_WP3" in v for section in meta.sections() for v in meta[section].values()):
+            raise ValueError("Stock Launcher patch slipped into ccNC package")
+        if meta["patch.1"]["target"] != "/system/app/HKMC_DiPO.odex" or "!projection.carplay-ultra" not in meta["nemesis"]["depends"]:
+            raise ValueError("ccNC package gates not preserved")
+    candidate.replace(output)
+    shutil.copyfile(work/"codec/ffmpeg-source-and-relink.zip", output.with_name(output.stem+"-ffmpeg-source-and-relink.zip"))
+    shutil.copyfile(args.widget, output.with_name(output.stem+"-widget.apk"))
+    print("Packaged release-derived ccNC test build:", output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("source", "baseline", "sdk", "ndk", "bak", "ffmpeg", "widget", "nemesis"):
+        parser.add_argument("--"+name, type=lambda value: Path(value).resolve(), required=True)
+    parser.add_argument("--version", required=True)
+    build(parser.parse_args())

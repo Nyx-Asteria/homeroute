@@ -1,64 +1,51 @@
 # Nyx HomeRoute ccNC test package
 
-This fork-only workflow is separate from the upstream integration PR. In the
-fork, enable Actions and run **Nyx HomeRoute ccNC test package → Run workflow**.
-Set the repository variable `AUTO_BUILD=true` to check for new integration
-branch commits twice an hour and automatically package them. Manual builds
-and repository dispatch (`build-homeroute-test`) always rebuild.
+This fork-only automation remains separate from the upstream feature PR.
+Run **Actions → Nyx HomeRoute ccNC test package → Run workflow**. It also
+runs on build-automation pushes to `stable` and checks for new integration
+branch commits twice an hour (set `AUTO_BUILD=false` to disable the scheduled
+checks). The dispatch event `build-homeroute-test` always rebuilds.
 
-Use the same dedicated PKCS12 Android test key as the ccNC fork. Add the
+## Required secrets
+
+Use the same dedicated PKCS12 Android test key as the ccNC fork. Set
 repository Actions secrets `ANDROID_KEYSTORE_BASE64`,
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and
 `ANDROID_KEY_PASSWORD`. Never commit the signing key or use the original
-developer's signing key.
+developer's signing key. No firmware files, separate repository, private
+download token, or additional secrets are necessary for this test workflow.
 
-## Firmware inputs
+## Verified public package dependency
 
-HomeRoute's ordinary native builder creates receiver deltas from exact
-known, compatible original files, and Porter creates DiPO smali patches.
-The workflow deliberately does not guess or bypass the hash/Porter gates.
-Provide your authorized files in a ZIP named `homeroute-inputs.zip`:
+The workflow downloads the exact public HomeRoute 1.0.0 package from the
+official NEMESIS Store, SHA-256
+`ec1ea61a084b3c50eb62e57ace7906918f5754cfd7899de0d4e41514365aacce`.
+It preserves the two published native receiver deltas, their input/output
+fingerprints, and the released DiPO fingerprint pack and three lifecycle
+hook records. The stock launcher patch is excluded. A change to the reviewed
+native gate sources or package checksum fails the build.
 
-```
-stock/
-  app/
-    HKMC_DiPO.apk
-    HKMC_DiPO.odex
-  framework/
-    ... original firmware's matching framework files ...
-receiver/
-  HKMC_DiPO.odex
-  libCarPlayCore.so
-  libCarPlayUtils.so
-```
+Our own native shim, patch applier, decoder, injected Java classes and signed
+widget are built using the feature source. Porter's own fingerprint-delta
+writer, parser and API-17 assembler generate and check the replacement
+classes; the released OEM hook records remain byte-identical. The new
+NEMESIS ZIP includes provenance and checks the reused data after packaging.
+The normal runtime receiver fingerprint and Porter compatibility checks
+still apply; this is not a compatibility bypass.
 
-The receiver folder must contain the actual loaded receiver inputs for
-reviewed projection.carplay-aa 1.0.27, not the already HomeRoute-patched
-versions. The verified SHA-256 values are:
+## Outputs and validation
 
-- Core: `1132fd7348ffe3d32352b1f4f91e3e80ebe3c9773efb7f4e77d2ca03ae030755`
-- Utils: `6a033458fbba03471a32d3e55800f9da2cbf198cbfd42bb6af17cb0add8f13a5`
+The workflow uploads the install ZIP, widget APK, rebuilt FFmpeg source and
+relink ZIP, SHA256SUMS and source commit from a pinned toolchain. Versions
+increase with the run number, and test artifacts are retained for 14 days.
+The source and relink bundle must accompany distribution of the install ZIP.
 
-Compute the ZIP SHA-256 and set Actions repository variable
-`HOMEROUTE_INPUTS_SHA256` to that value. Provide either a private
-download URL as Actions secret `HOMEROUTE_INPUTS_URL`, or a private GitHub
-release containing that ZIP, with repository variables
-`HOMEROUTE_INPUT_REPOSITORY` (owner/repo) and `HOMEROUTE_INPUT_TAG`
-(tag), plus a read-only release access token as secret
-`HOMEROUTE_INPUT_TOKEN`. No private build repository is needed if the URL
-is used. Keep the original firmware inputs out of the public source tree.
+The released-store route is useful for widget tests. It cannot reproduce
+the exact target ODEX or execute ARM gate tests against original receiver
+images without firmware. Full firmware-backed validation is still necessary
+before claiming expanded vehicle compatibility. Use the ordinary upstream
+`tools/build.py --stock ... --receiver ...` for that validation. HomeRoute
+continues to conflict with CarPlay Ultra and needs compatible CarPlay/AA
+1.0.27 receiver inputs. Do not bypass these guards.
 
-## Outputs
-
-The Windows runner uses the normal HomeRoute build scripts, with pinned
-NEMESIS, projection.carplay-aa, Android tooling, FFmpeg and smali inputs.
-It runs host tests, signs the companion APK, builds the ccNC variant's
-NEMESIS package (no factory Home patch), runs native gate tests, and uploads
-only the install ZIP, widget APK, FFmpeg source/relink ZIP, source SHA and
-checksums. No raw input archive or signing key is uploaded. The unique
-numeric test version increases with each workflow run. Test artifact
-retention is 14 days. These are not official HomeRoute releases.
-
-Use the matching ccNC test build and the companion APK with the same test
-key. This build does not change HomeRoute's existing receiver compatibility
-constraints; do not stack receiver patch packages on an unverified receiver.
+These builds are fork test artifacts, not official releases from HomeRoute.
