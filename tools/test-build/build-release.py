@@ -1,12 +1,14 @@
 """Assemble a ccNC test package from a pinned, released HomeRoute patch pack.
 
-Only the unchanged OEM-target deltas and fingerprints come from the binary
-release. The native shim, delta applier, FFmpeg decoder (incl. relink materials),
+The original EV6 deltas and Porter fingerprints come from the binary
+release; the K5 deltas were generated offline from reviewed mounted files. The native shim, delta applier, FFmpeg decoder (incl. relink materials),
 injected Java classes and signed widget are built from the feature sources.
-No original firmware is extracted, regenerated, or required.
+No original firmware is uploaded to the repository or required by CI.
 """
 from __future__ import annotations
 import argparse
+import base64
+import json
 import configparser
 import hashlib
 import os
@@ -17,18 +19,20 @@ import subprocess
 import sys
 import zipfile
 
-BASELINE_SHA = os.environ.get("HOMEROUTE_BASELINE_SHA", "")
+BASELINE_SHA = "a60e76f8df1dc43aae3dc22e3b5495f2137539ad46595a0cc66baefc6afb206c"
 INPUTS = (b"core|ee821de523634a17725305b964b5b3f7|9af54b8e506a67f4756e462c24e835e7\n"
           b"utils|1d5d95d4e71bc82974b16817ab5e8a39|63a5f0d1a8fbf444ddf01397d48fd6ec\n")
 # Fail closed if the selected feature branch changes any native patch/gate ABI.
 SOURCE_SHA = {
     "native/gates.S": "b6a831be974a00ef01ee16e528909a3ae3cfc9a11e0295aeb56592f9acdddd61",
-    "native/receiver.c": "f224e145634d151910ca4375df3482bb400a2498679832d04cece53b97e3c166",
+    "native/receiver.c": "31d4b74cddc27a44dacb59cc46796590faf775fa8ad606233c38de8eec316a23",
+    "native/receiver_profile.h": "b9c403e152dea72c9e382043dbd3fe23fe998d7386d27f84a9431b06211bcde4",
     "native/apply.c": "5f8cedd455643f2517c2e68dbc6dc39efa6467e14712b7db2ec15ba8e1fa4910",
-    "tools/native_patch.py": "1e3f7f102a62c3e8e4cb7157633a02829b811e03351031d21f0ff0200d7ef554",
+    "tools/native_patch.py": "15101bfadb4519138ad4eec62f266837593107abe2e28d61d481127efbf27169",
+    "package/bin/patch": "0fee2a41cd66133438e2ec6d04f8c600cab6252c1ab928c17cd20209471050d8"
 }
-REUSE = ("files/inputs", "files/core.delta", "files/utils.delta",
-         "files/porter/fp/HKMC_DiPO.zip", "files/porter/fp/HKMC_DiPO.ids",
+K5_REVIEW_SHA = "70836e2530932eb275b2b3ba63d5503e0a834cd428bdb51b1351e1fb5947df03"
+REUSE = ("files/porter/fp/HKMC_DiPO.zip", "files/porter/fp/HKMC_DiPO.ids",
          "files/porter/ref/HKMC_DiPO.res")
 
 
@@ -69,20 +73,47 @@ def stage_baseline(archive, source, package, old_delta):
         if meta["nemesis"]["id"] != "homeroute" or meta["nemesis"]["package-version"] != "1.0.1":
             raise ValueError("Wrong Store baseline")
         inputs = z.read("files/inputs")
-        print("1.0.1 receiver fingerprints:", inputs.decode("ascii"), flush=True)
+        if inputs != INPUTS:
+            raise ValueError("Official 1.0.1 receiver fingerprints changed")
+        print("Verified official EV6 receiver fingerprints:", inputs.decode("ascii"), flush=True)
+        review = Path(__file__).with_name("k5-receiver-deltas.json").read_bytes()
+        if digest(review) != K5_REVIEW_SHA:
+            raise ValueError("Reviewed K5 delta manifest changed")
+        k5 = json.loads(review)
+        if k5["profile"] != "k5-september-2026" or set(k5["libraries"]) != {"core", "utils"}:
+            raise ValueError("Unexpected K5 receiver profile")
+        from native_patch import PROFILES
+        rows = []
         for kind in ("core", "utils"):
-            rows = [row.split(b"|") for row in inputs.splitlines() if row.startswith(kind.encode()+b"|")]
-            if len(rows) != 1 or len(rows[0]) != 3 or any(len(h) != 32 or any(ch not in b"0123456789abcdef" for ch in h) for h in rows[0][1:]):
-                raise ValueError("Malformed receiver fingerprint manifest")
-        for kind in ("core", "utils"):
-            check_delta(z.read("files/"+kind+".delta"))
+            old = next(row.split(b"|") for row in inputs.splitlines() if row.startswith(kind.encode()+b"|"))
+            legacy = z.read("files/"+kind+".delta")
+            check_delta(legacy)
+            legacy_name = f"files/{kind}.{old[1].decode()}.delta"
+            (package/legacy_name).write_bytes(legacy)
+            rows.append(old)
+            record = k5["libraries"][kind]
+            if record["input_sha256"] != PROFILES[k5["profile"]][kind]:
+                raise ValueError(f"Reviewed K5 {kind} SHA-256 no longer matches source profile")
+            before, after = record["input_md5"], record["output_md5"]
+            if any(len(h) != 32 or any(ch not in "0123456789abcdef" for ch in h) for h in (before, after)):
+                raise ValueError("Malformed K5 fingerprints")
+            if before == after or before.encode() in old[1:] or after.encode() in old[1:]:
+                raise ValueError("Ambiguous K5 fingerprints")
+            payload = base64.b64decode(record["delta_base64"], validate=True)
+            if digest(payload) != record["delta_sha256"]:
+                raise ValueError(f"K5 {kind} delta digest mismatch")
+            check_delta(payload)
+            (package/f"files/{kind}.{before}.delta").write_bytes(payload)
+            rows.append([kind.encode(), before.encode(), after.encode()])
+            print(f"K5 {kind}: {before} -> {after}, delta SHA-256 {digest(payload)}", flush=True)
+        (package/"files/inputs").write_bytes(b"".join(b"|".join(row)+b"\n" for row in rows))
         for name in REUSE:
             dst = package/name
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(z.read(name))
         old_delta.parent.mkdir(parents=True, exist_ok=True)
         old_delta.write_bytes(z.read("files/porter/delta/HKMC_DiPO.delta"))
-    print("Verified pinned Store receiver deltas, stock DiPO fingerprints and unchanged gate sources.", flush=True)
+    print("Verified official EV6 and offline-reviewed K5 receiver deltas; preserved stock DiPO fingerprints.", flush=True)
 
 
 def run(source, *args):
@@ -100,8 +131,7 @@ def build(args):
     staging = work/"package"
     work.mkdir(parents=True, exist_ok=True)
     stage_package(root/"package", staging, root)
-    # Stable-only experimental fingerprint policy; keep PR sources unchanged.
-    shutil.copyfile(helpers.parent.parent/"package/bin/patch", staging/"bin/patch")
+    # stage_package uses the strict profile-aware wrapper from the integration source.
     cert = verify_widget(args.widget, args.sdk)
     stage_ccnc_variant(staging, cert, args.version)
     # Declare the companion using NEMESIS's native APK lifecycle, not a
@@ -167,17 +197,24 @@ def build(args):
         staging/"files/porter/fp/HKMC_DiPO.zip", smali, dest)
     (staging/"files/HomeRoute-build-provenance.txt").write_text(
         "Base: HomeRoute 1.0.1 public NEMESIS Store package (pinned SHA-256 "+BASELINE_SHA+")\n"
-        "Preserved: DiPO stock fingerprints and lifecycle hooks, exact receiver deltas; experimental input/output MD5 mismatches are warnings.\n"
+        "Preserved: DiPO stock fingerprints and lifecycle hooks, original EV6 deltas. Added offline-reviewed K5 deltas; exact input and output MD5 required.\n"
         "Rebuilt: native shim and patch applier, Java classes, FFmpeg codec, signed ccNC APK.\n"
-        "No private firmware available: actual target-port and ARM gate execution tests remain required before claiming compatibility.\n",
+        "K5 native deltas were generated and byte-verified offline against the mounted pair using LLVM 17 gates. Actual target-port, ARM execution and vehicle testing remain required.\n",
         encoding="utf8", newline="\n")
     output = root/"dist"/f"homeroute-{args.version}.zip"
     output.parent.mkdir(exist_ok=True)
     candidate = work/output.name
     run(root, sys.executable, args.nemesis/"NEMESIS Source/tools/make_nemesis_package.py", staging, "-o", candidate)
     with zipfile.ZipFile(args.baseline) as base, zipfile.ZipFile(candidate) as rebuilt:
-        if rebuilt.read("bin/patch") != (helpers.parent.parent/"package/bin/patch").read_bytes():
-            raise ValueError("Experimental patch policy missing from package")
+        if rebuilt.read("bin/patch") != (root/"package/bin/patch").read_bytes():
+            raise ValueError("Strict profile-aware patch wrapper missing from package")
+        if rebuilt.read("files/inputs") != (staging/"files/inputs").read_bytes():
+            raise ValueError("Packaged receiver fingerprints changed")
+        for row in (staging/"files/inputs").read_bytes().splitlines():
+            kind, before, _ = row.decode("ascii").split("|")
+            name = f"files/{kind}.{before}.delta"
+            if rebuilt.read(name) != (staging/name).read_bytes():
+                raise ValueError(f"Packaged receiver delta changed: {name}")
         for name in REUSE:
             if rebuilt.read(name) != base.read(name):
                 raise ValueError(f"Packaged reviewed data changed: {name}")

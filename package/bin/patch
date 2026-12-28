@@ -4,22 +4,56 @@ kind=$1
 source=$2
 target=$3
 case "$kind" in core|utils) ;; *) print -r -- "HomeRoute: unknown patch"; exit 1 ;; esac
+valid_md5() {
+    [ "${#1}" = 32 ] || return 1
+    case "$1" in *[!0-9a-f]*) return 1;; esac
+}
+file_md5() {
+    hash=$(md5 "$1") || return 1
+    case "$hash" in
+        'MD5 ('*') = '*) hash=${hash##* = };;
+        *) hash=${hash%%[[:space:]]*};;
+    esac
+    valid_md5 "$hash" || return 1
+    print -r -- "$hash"
+}
+actual=$(file_md5 "$source") || exit 1
 before=
 after=
-while IFS='|' read -r name old new; do
-    if [ "$name" = "$kind" ]; then before=$old; after=$new; break; fi
+count=0
+already=0
+expected=
+while IFS='|' read -r name old new extra; do
+    [ "$name" = "$kind" ] || continue
+    valid_md5 "$old" && valid_md5 "$new" && [ -z "$extra" ] && [ "$old" != "$new" ] || exit 1
+    count=$((count+1))
+    expected="${expected:+$expected, }$old"
+    if [ "$actual" = "$new" ]; then
+        [ "$already" = 0 ] || exit 1
+        already=1
+    fi
+    if [ "$actual" = "$old" ]; then
+        [ -z "$before" ] || exit 1
+        before=$old
+        after=$new
+    fi
 done < ./files/inputs
-[ -n "$before" ] && [ -n "$after" ] || exit 1
-hash=$(md5 "$source") || exit 1
-matched=
-for word in $hash; do
-    [ "$word" = "$after" ] && exit 10
-    [ "$word" = "$before" ] && matched=1
-done
-[ "$matched" = 1 ] || print -r -- "HomeRoute: experimental input mismatch ($kind): $hash; expected $before; continuing"
-./bin/apply "./files/$kind.delta" "$source" "$target" || exit 1
-if hash=$(md5 "$target"); then
-    for word in $hash; do [ "$word" = "$after" ] && exit 0; done
+if [ "$already" = 1 ]; then
+    [ -z "$before" ] || exit 1
+    exit 10
 fi
-print -r -- "HomeRoute: experimental output mismatch ($kind): $hash; expected $after; accepting delta output"
-exit 0
+[ -n "$before" ] || { print -r -- "HomeRoute: unsupported $kind input (MD5 $actual; expected $expected); refusing changes"; exit 1; }
+# Single-profile builds retain the original ZIP format. Multi-profile builds
+# always use the exact input identity in the delta filename.
+if [ "$count" = 1 ]; then
+    delta="./files/$kind.delta"
+else
+    delta="./files/$kind.$before.delta"
+fi
+./bin/apply "$delta" "$source" "$target" || exit 1
+if hash=$(file_md5 "$target"); then
+    [ "$hash" = "$after" ] && exit 0
+fi
+rm -f "$target"
+print -r -- "HomeRoute: output validation failed (expected $after)"
+exit 1

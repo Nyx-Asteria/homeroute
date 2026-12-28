@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sha=$(git ls-remote https://github.com/Nyx-Asteria/homeroute.git refs/heads/feature/ccnc-widget | cut -f1)
+          sha=$(git ls-remote https://github.com/Nyx-Asteria/homeroute.git refs/heads/test/ccnc-widget-k5 | cut -f1)
           [[ "$sha" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || { echo "Source branch unavailable"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -62,7 +62,7 @@ jobs:
           # remote object format; checkout's default empty SHA-1 init does not.
           git clone --depth 1 --branch stable https://github.com/Nyx-Asteria/homeroute.git automation
           if ($LASTEXITCODE -ne 0 -or (git -C automation rev-parse HEAD) -ne $env:EXPECTED_AUTOMATION) { throw 'Build automation changed during checkout; dispatch the latest stable workflow.' }
-          git clone --depth 1 --branch feature/ccnc-widget https://github.com/Nyx-Asteria/homeroute.git source
+          git clone --depth 1 --branch test/ccnc-widget-k5 https://github.com/Nyx-Asteria/homeroute.git source
           if ($LASTEXITCODE -ne 0 -or (git -C source rev-parse HEAD) -ne $env:EXPECTED_SOURCE) { throw 'Integration branch changed during checkout; rebuild the latest revision.' }
       - uses: actions/checkout@v5
         with:
@@ -87,7 +87,7 @@ jobs:
           Invoke-WebRequest -Uri 'https://portal.xwtk.cloud/nemesis/v1/store/download/homeroute/1.0.1' -UserAgent 'NEMESIS/1.18.0' -OutFile $archive
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "Official 1.0.1 baseline SHA256: $hash"
-          "HOMEROUTE_BASELINE_SHA=$hash" >> $env:GITHUB_ENV
+          if ($hash -ne 'a60e76f8df1dc43aae3dc22e3b5495f2137539ad46595a0cc66baefc6afb206c') { throw 'Official baseline differs from verified 1.0.1 distribution.' }
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -145,7 +145,7 @@ jobs:
         working-directory: source
         shell: pwsh
         run: |
-          python -m unittest tests.test_ccnc_variant tests.test_lifecycle tests.test_java_startup tests.test_branding
+          python -m unittest tests.test_ccnc_variant tests.test_lifecycle tests.test_java_startup tests.test_branding tests.test_receiver_profiles
           if ($LASTEXITCODE -ne 0) { throw 'Host tests failed.' }
       - name: Build and sign companion, then build matching NEMESIS package
         working-directory: source
