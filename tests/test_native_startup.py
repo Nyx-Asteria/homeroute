@@ -795,6 +795,15 @@ EXPORT int ehr_test_receive(int stop_first) {
                 self.assertEqual(startup.initialize(), 1)
                 self.assertEqual(startup.opens, ['libCarPlayCore.so', 'libCarPlayCoreUtils.so'])
 
+    def test_receiver_profile_requires_matching_setup_export(self):
+        startup = Startup(self.image, self.libraries)
+        startup.missing = 'AirPlayReceiverSessionSetup'
+        self.assertEqual(startup.initialize(), 0)
+        self.assertEqual(startup.properties['sys.ehr.status'], 'unsupported-receiver-profile')
+        self.assertEqual(startup.methods, [])
+        startup.missing = None
+        self.assertEqual(startup.initialize(), 1)
+
     def test_missing_library_reports_owner_then_retries(self):
         for library, status in (('libCarPlayCore.so', 'core-open-failed'),
                                 ('libCarPlayCoreUtils.so', 'coreutils-open-failed')):

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "receiver_profile.h"
 #include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
@@ -506,9 +507,17 @@ EXPORT JNIEXPORT jboolean JNICALL Java_ev_homeroutes_Bridge_initialize(JNIEnv *e
     Dl_info identity;
     if(!dladdr((void*)AirPlayReceiverSessionScreen_Create,&identity)) { LOG("Cannot locate receiver base"); __system_property_set("sys.ehr.status","core-base-failed"); return JNI_FALSE; }
     core_base=(uintptr_t)identity.dli_fbase;
-    /* Exact-build guards in the package patcher cover these private stock entry points. */
-    derive=(void*)(core_base+0xf015); screen_cleanup=(void*)(core_base+0x14481);
-    idle_update=(void*)(core_base+0xd8e1);
+    void *setup_symbol=dlsym(core,"AirPlayReceiverSessionSetup");
+    struct ehr_receiver_profile profile;
+    if (!setup_symbol || !ehr_receiver_profile((uintptr_t)AirPlayReceiverSessionScreen_Create-core_base,
+                                                (uintptr_t)setup_symbol-core_base,&profile)) {
+        LOG("Unsupported receiver profile");
+        __system_property_set("sys.ehr.status","unsupported-receiver-profile");
+        return JNI_FALSE;
+    }
+    derive=(void*)(core_base+profile.derive);
+    screen_cleanup=(void*)(core_base+profile.cleanup);
+    idle_update=(void*)(core_base+profile.idle);
     __system_property_set("sys.ehr.status","jni:vm");
     if((*e)->GetJavaVM(e,&vm)!=JNI_OK) { LOG("Cannot obtain receiver Java VM"); return JNI_FALSE; }
     __system_property_set("sys.ehr.status","jni:frame");
