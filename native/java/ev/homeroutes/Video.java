@@ -33,6 +33,7 @@ final class Video {
     private ByteBuffer annexB, configuration;
     private final FloatBuffer vertices = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] transform = new float[16];
+    private final int[] fitBounds = new int[4];
     private int program, texture, width, height, targetWidth, targetHeight, p, uv, matrix, image;
     private boolean frameReady, calibratedFrame, initialized, contextLost, recoveryPending;
     private final Object gate = new Object();
@@ -377,7 +378,14 @@ final class Video {
         if (!EGL14.eglMakeCurrent(display,window,window,context)) {
             windowFailure("Home context"); return;
         }
-        GLES20.glViewport(0,0,targetWidth,targetHeight); GLES20.glUseProgram(program);
+        if (CcncAccess.widgetMode()) {
+            Viewport.fit(width,height,targetWidth,targetHeight,fitBounds);
+            GLES20.glViewport(0,0,targetWidth,targetHeight);
+            GLES20.glClearColor(0f,0f,0f,1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            GLES20.glViewport(fitBounds[0],fitBounds[1],fitBounds[2],fitBounds[3]);
+        } else GLES20.glViewport(0,0,targetWidth,targetHeight);
+        GLES20.glUseProgram(program);
         vertices.position(0); GLES20.glVertexAttribPointer(p,2,GLES20.GL_FLOAT,false,16,vertices); GLES20.glEnableVertexAttribArray(p);
         vertices.position(2); GLES20.glVertexAttribPointer(uv,2,GLES20.GL_FLOAT,false,16,vertices); GLES20.glEnableVertexAttribArray(uv);
         GLES20.glUniformMatrix4fv(matrix,1,false,transform,0);
