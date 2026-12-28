@@ -180,6 +180,7 @@ class JavaStartupTests(unittest.TestCase):
 
     def test_reconnect_after_repeated_home_allocation_failure(self):
         self.decoder_case('allocation-reconnect')
+        self.decoder_case('allocation-disconnect')
 
     def test_surface_replaced_during_failed_swap_recovers_cached_frame(self):
         subprocess.run([self.java, '-ea', '-classpath', self.classpath,
@@ -188,7 +189,7 @@ class JavaStartupTests(unittest.TestCase):
 
     def test_context_loss_reconstructs_only_on_later_session(self):
         for operation in ('create', 'bind', 'swap', 'pbuffer'):
-            for recovery in ('success', 'failed', 'replace', 'detach'):
+            for recovery in ('success', 'failed', 'replace', 'detach', 'allocation'):
                 with self.subTest(operation=operation, recovery=recovery):
                     subprocess.run([self.java, '-ea', '-classpath', self.classpath,
                         'ev.homeroutes.DecoderStartupTest', 'context', operation, recovery],

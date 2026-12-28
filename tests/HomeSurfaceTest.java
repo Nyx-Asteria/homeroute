@@ -87,6 +87,44 @@ public final class HomeSurfaceTest {
         check("native-evidence".equals(SystemProperties.values.get("sys.ehr.status")),"Home masked native detail");
         check("java-evidence".equals(SystemProperties.values.get("sys.ehr.java")),"Home masked Java failure");
     }
+    private static void replacementRearms(String event) throws Exception {
+        Handler ui=new Handler(Looper.getMainLooper());
+        Receiver receiver=new Receiver();
+        ServiceManager.service=receiver;
+        FrameLayout parent=new FrameLayout();
+        TextureView stock=stockView(new BroadcastContext());
+        parent.addView(stock,0,new FrameLayout.LayoutParams(new ViewGroup.MarginLayoutParams()));
+        HomeSurface.install(stock);
+        stock.attachment.onViewAttachedToWindow(stock); ui.runAll();
+        TextureView overlay=(TextureView)parent.children.get(1);
+        overlay.surface=new SurfaceTexture(1);
+        overlay.listener.onSurfaceTextureAvailable(overlay.surface,800,480);
+        receiver.callback(HomeSurface.REPLACE,receiver.serial,false); ui.runAll();
+        if ("detach".equals(event)) {
+            stock.attachment.onViewDetachedFromWindow(stock); ui.runDelayed();
+            check(parent.children.size() == 1,"Detached Home recreated an overlay");
+            stock.attachment.onViewAttachedToWindow(stock); ui.runAll();
+        } else ui.runDelayed();
+        overlay=(TextureView)parent.children.get(1);
+        overlay.surface=new SurfaceTexture(2);
+        overlay.listener.onSurfaceTextureAvailable(overlay.surface,800,480);
+        if ("visible".equals(event)) {
+            receiver.visibility(receiver.serial,true); ui.runAll();
+        } else if ("texture".equals(event)) {
+            overlay.listener.onSurfaceTextureDestroyed(overlay.surface);
+            overlay.surface=null; ui.runAll();
+            overlay.surface=new SurfaceTexture(3);
+            overlay.listener.onSurfaceTextureAvailable(overlay.surface,800,480);
+        } else if ("receiver".equals(event)) {
+            receiver.death.binderDied();
+            receiver=new Receiver(); ServiceManager.service=receiver;
+            ui.runAll(); ui.runDelayed();
+        }
+        receiver.callback(HomeSurface.REPLACE,receiver.serial,false); ui.runAll(); ui.runDelayed();
+        check(parent.children.size() == 2 && parent.children.get(1) != overlay && overlay.listener == null,
+            "Recovery remained blocked after "+event);
+        stock.attachment.onViewDetachedFromWindow(stock); ui.runAll();
+    }
     public static void main(String[] args) throws Exception {
         SystemProperties.values.put("sys.ehr.status","native-evidence");
         SystemProperties.values.put("sys.ehr.java","java-evidence");
@@ -228,6 +266,7 @@ public final class HomeSurfaceTest {
         lookups=ServiceManager.lookups;
         ui.runDelayed();
         check(ServiceManager.lookups == lookups,"Detached Home kept polling");
+        for (String event : new String[]{"visible","texture","receiver","detach"}) replacementRearms(event);
         System.out.println("Home diagnostics/ownership: passed (host boundary doubles)");
     }
 }

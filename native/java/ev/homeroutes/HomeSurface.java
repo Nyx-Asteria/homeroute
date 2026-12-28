@@ -38,10 +38,10 @@ public final class HomeSurface implements View.OnAttachStateChangeListener,
             ui.post(new Runnable() { public void run() {
                 if (serial == generation && overlay != null && receiver != null) {
                     if (code == REPLACE) {
-                        // Only one fresh TextureView until a frame is presented or Home reattaches.
+                        // Only one automatic replacement per uninterrupted failure.
                         if (!replacementPending) {
-                            replacementPending = true;
                             removeOverlay();
+                            replacementPending = true;
                             retry();
                         }
                         return;
@@ -96,7 +96,6 @@ public final class HomeSurface implements View.OnAttachStateChangeListener,
 
     @Override public void onViewDetachedFromWindow(View view) {
         attached = false;
-        replacementPending = false;
         ui.removeCallbacks(this);
         removeOverlay();
     }
@@ -193,6 +192,7 @@ public final class HomeSurface implements View.OnAttachStateChangeListener,
 
     private void disconnect() {
         ++generation;
+        replacementPending = false;
         if (overlay != null) overlay.setAlpha(0f);
         status("disconnected");
         if (receiver != null) {

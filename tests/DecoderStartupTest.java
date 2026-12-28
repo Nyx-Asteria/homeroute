@@ -408,7 +408,7 @@ public final class DecoderStartupTest {
         check(send(session,false) == 0 && EGL14.swaps == 3,"Live video did not resume after replacement");
     }
 
-    private void allocationReconnect() throws Exception {
+    private void allocationReconnect(boolean disconnect) throws Exception {
         initialize();
         Owner owner=new Owner();
         long session=start();
@@ -423,7 +423,8 @@ public final class DecoderStartupTest {
         check(send(session,true) == 0,"Missing Home window blocked initial video");
         DecoderFixture.results.add(1);
         check(send(session,false) == 0 && EGL14.swaps == 0,"Retried failed allocation per frame");
-        Bridge.stopped(session); gl.runAll();
+        if (disconnect) Bridge.ended(); else Bridge.stopped(session);
+        gl.runAll();
         long next=start();
         DecoderFixture.results.add(0); DecoderFixture.results.add(1);
         check(send(next,true) == 0 && EGL14.swaps == 1,"Reconnect left Home stranded");
@@ -534,10 +535,18 @@ public final class DecoderStartupTest {
             session=start();
         }
         DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        if ("allocation".equals(recovery)) EGL14.createError=EGL14.EGL_BAD_ALLOC;
         check(send(session,true) == 0,"Later session did not reconstruct private graphics");
         check(get(Video.class,video,"context") != oldContext && EGL14.contexts.size() == 1
                 && DecoderFixture.live.size() == 1,"Recovery reused a permanently lost context");
-        if ("detach".equals(recovery)) {
+        if ("allocation".equals(recovery)) {
+            check(EGL14.swaps == 1 && owner.events.get(owner.events.size()-1).endsWith(":replace"),
+                "Window failure during reconstruction did not request a new target");
+            Surface previous=target;
+            target=register(owner,23); gl.runAll();
+            check(previous.released && (Boolean)get(Bridge.class,null,"showing"),
+                "Reconstructed graphics could not present on replacement Home");
+        } else if ("detach".equals(recovery)) {
             check(EGL14.swaps == 1,"Detached Home received recovered output");
             owner=new Owner(); target=register(owner,23); gl.runAll();
             owner.expect("23:true");
@@ -721,7 +730,8 @@ public final class DecoderStartupTest {
             case "gl-draw": test.glError(false); break;
             case "diagnostics": test.diagnostics(); break;
             case "target-bind": test.targetBindFailure(); break;
-            case "allocation-reconnect": test.allocationReconnect(); break;
+            case "allocation-reconnect": test.allocationReconnect(false); break;
+            case "allocation-disconnect": test.allocationReconnect(true); break;
             case "context": test.contextLoss(args[1],args[2]); break;
             case "context-before-packet": test.contextBeforePacket(); break;
             case "dimensions": test.dimensions(); break;
