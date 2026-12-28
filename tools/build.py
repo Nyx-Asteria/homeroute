@@ -50,13 +50,20 @@ def stage_package(source, destination, legal_dir):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stock', type=Path, required=True, help='authorized decoded system directory')
-    parser.add_argument('--receiver', type=Path, default=ROOT/'.local/car', help='actually loaded receiver libraries')
+    parser.add_argument('--receiver', type=Path, default=ROOT/'.local/car', help='actually loaded receiver libraries and Porter validation ODEX files')
+    parser.add_argument('--additional-receiver', type=Path, action='append', default=[],
+                        help='additional reviewed Core/Utils pair for the same package; repeat as needed')
     parser.add_argument('--ndk', type=Path, default=ROOT/'.local/toolchain/android-ndk-r21e/toolchains/llvm/prebuilt/windows-x86_64')
     parser.add_argument('--sdk', type=Path, default=os.environ.get('ANDROID_HOME'))
     parser.add_argument('--ffmpeg-archive', type=Path)
     parser.add_argument('--bak', type=Path, default=Path(os.environ['TEMP'])/'bak')
     parser.add_argument('--nemesis', type=Path, default=ROOT.parent/'hmg_nemesis')
     args=parser.parse_args()
+    receivers = [args.receiver, *args.additional_receiver]
+    profiles = [native_patch.receiver_profile(directory) for directory in receivers]
+    if len(set(profiles)) != len(profiles):
+        raise ValueError('Duplicate receiver profile')
+    print("Receiver profiles:", ", ".join(profiles), flush=True)
     BUILD.mkdir(parents=True,exist_ok=True)
     stage_package(ROOT/'package', PACKAGE, ROOT)
     clang=args.ndk/'bin/clang.exe'
@@ -77,12 +84,20 @@ def main():
         obj=BUILD/(kind+'.o'); elf=BUILD/(kind+'.elf')
         run(clang,*arm,*(['-DCORE'] if kind=='core' else []),'-c',ROOT/'native/gates.S','-o',obj)
         run(lld,'-static','--no-dynamic-linker','-e','info_gate' if kind=='core' else 'bridge_gate','-T',linker,'-o',elf,obj)
-        gate,symbols=native_patch.gate_image(elf)
-        source=(args.receiver/library).read_bytes()
-        patched=native_patch.patch(source,kind,gate,symbols)
-        (BUILD/library).write_bytes(patched)
-        (PACKAGE/('files/'+kind+'.delta')).write_bytes(native_patch.delta(source,patched))
-        inputs.append(f'{kind}|{native_patch.fingerprint(source)}|{native_patch.fingerprint(patched)}')
+        for directory, profile in zip(receivers, profiles):
+            gate,symbols=native_patch.gate_image(elf)
+            source=(directory/library).read_bytes()
+            patched=native_patch.patch(source,kind,gate,symbols)
+            before=native_patch.fingerprint(source)
+            after=native_patch.fingerprint(patched)
+            if len(receivers) == 1:
+                (BUILD/library).write_bytes(patched)
+                dest=PACKAGE/'files'/f'{kind}.delta'
+            else:
+                (BUILD/f'{profile}-{library}').write_bytes(patched)
+                dest=PACKAGE/'files'/f'{kind}.{before}.delta'
+            dest.write_bytes(native_patch.delta(source,patched))
+            inputs.append(f'{kind}|{before}|{after}')
     (PACKAGE/'files/inputs').write_text('\n'.join(inputs)+'\n',encoding='ascii',newline='\n')
     android=args.sdk/'platforms/android-30/android.jar'
     classes=BUILD/'classes'; dex=BUILD/'dex'; smali=BUILD/'smali'
@@ -165,7 +180,8 @@ def main():
     candidate = BUILD/output.name
     run(sys.executable,args.nemesis/'NEMESIS Source/tools/make_nemesis_package.py',PACKAGE,'-o',candidate)
     # A long-lived build host can have an obsolete native_patch in sys.modules.
-    run(sys.executable,ROOT/'tools/native_patch.py',candidate,args.receiver.resolve(),BUILD)
+    for directory in receivers:
+        run(sys.executable,ROOT/'tools/native_patch.py',candidate,directory.resolve(),BUILD)
     candidate.replace(output)
     companion = output.with_name(output.stem + '-ffmpeg-source-and-relink.zip')
     shutil.copyfile(BUILD/'codec/ffmpeg-source-and-relink.zip', companion)

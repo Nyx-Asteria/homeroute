@@ -44,11 +44,22 @@ Both screenshots are from a US Kia EV6. Location and route details are obscured 
 ## Compatibility
 
 - **Head unit:** Gen5W with Android API 19, ARMv7 and a compatible factory Home map. The package accepts any model and firmware label. The store listing alone cannot confirm compatibility.
-- **Requirements:** NEMESIS 1.18.0 or later and CarPlay/AA 1.0.27 or later. LivePatch must be able to patch both Launcher and DiPO. Both receiver libraries must match the reviewed CarPlay/AA 1.0.27 inputs. A version number alone is not sufficient.
+- **Requirements:** NEMESIS 1.18.0 or later and CarPlay/AA 1.0.27 or later. LivePatch must be able to patch both Launcher and DiPO. Both receiver libraries must match a reviewed CarPlay/AA 1.0.27 receiver profile included in the package. A version number alone is not sufficient.
 - **Conflicts:** CarPlay Ultra changes the same receiver hooks. HomeRoute cannot run alongside it or [earlier packages](#moving-from-earlier-packages) named `homeroutes` or `ev.homeroutes`.
 - **Phone:** CarPlay only. Google Maps on an iPhone uses CarPlay, not Android Auto. HomeRoute does not support Android Auto.
 
 Earlier builds showed Apple Maps and Google Maps over wired CarPlay on a US EV6 with May 2026 firmware `260507`. With 0.2.19 the driver confirmed wireless CarPlay stayed connected on Home, tapping the map opened CarPlay, music continued during navigation, and the reverse camera took priority. These observations do not establish support for other vehicles.
+
+### Additional receiver profile (development)
+
+The native builder recognizes a second exact Core/Utils pair from a US Kia K5,
+Android 4.4.2, September 2026 system build, with CarPlay/AA 1.0.27 applied.
+Its receiver functions, linker entries and private helper addresses differ
+from the May EV6 receiver. The installer continues to refuse unrecognized
+inputs and verifies the complete patched output. This profile has been
+checked against the supplied mounted binary pair offline; it does **not**
+establish that factory Launcher/DiPO porting or CarPlay map display works on
+the K5. Vehicle validation is still required before declaring support.
 
 ### Other vehicles and regions
 
@@ -79,11 +90,26 @@ The [builder](tools/build.py) expects NDK r21e targeting API 19, Android SDK pla
 python tools/build.py --stock <decoded-system> --sdk <Android-SDK>
 ```
 
+The default invocation packages one reviewed receiver pair. To include both
+profiles in one ZIP, supply the other authorized mounted library pair in an
+additional directory:
+
+```text
+python tools/build.py --stock <decoded-system> --sdk <Android-SDK> --receiver <primary-receiver> --additional-receiver <other-receiver>
+```
+
+Each pair must be recognized and belong to a single profile. The installer
+selects the native delta by the exact input MD5 and checks the patched MD5.
+Additional directories supply native receiver libraries only; the primary
+decoded firmware and receiver ODEX files are used for the Porter build and
+its build-time checks. LivePatch's Launcher and DiPO compatibility checks
+remain required on every target. A new profile doesn't bypass them.
+
 The decoder build also needs Git Bash, GNU Make (`HOMEROUTE_MAKE` can select its executable) and the [FFmpeg 6.1.7 source archive](https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz) at `.local/ffmpeg-6.1.7.tar.xz` or supplied with `--ffmpeg-archive`. The builder checks the pinned archive hash before extracting it.
 
 Output: `dist/homeroute-1.0.1.zip`. The install ZIP carries exact-input binary deltas, its own decoder and Porter patches, not full OEM libraries. Only the install ZIP goes on the head unit; the accompanying `-ffmpeg-source-and-relink.zip` contains exact FFmpeg source, build instructions and relinkable objects. Distribute both together if sharing this build. Decoder tests use host FFmpeg to generate silent synthetic video. Review video-patent obligations before publication.
 
-Build before running `python -m unittest tests.test_gates tests.test_patch.PatchTests`. The ARM checks run against the receiver images reconstructed from the current install ZIP, not a separately generated patch.
+Build before running `python -m unittest tests.test_gates tests.test_patch.PatchTests`. Set `EHR_RECEIVER_DIR` to the authorized receiver directory being tested; repeat for each included receiver profile. The ARM checks run against the receiver images reconstructed from the current install ZIP, not a separately generated patch.
 
 The original store icon is `assets/homeroutes.svg`; the package uses `package/icon.png` (256 × 256 PNG). NEMESIS decodes raster favicons, caps them at 256 KiB and scales them for its package and list views.
 
