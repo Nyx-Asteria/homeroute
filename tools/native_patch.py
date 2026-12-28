@@ -8,12 +8,50 @@ import zipfile
 
 LIBRARIES = {'core': 'libCarPlayCore.so', 'utils': 'libCarPlayUtils.so'}
 
-# Reviewed May 2026 US EV6 inputs with the inspected CarPlay/AA 1.0.27 patches.
-# Keep this allowlist independent of the generated package input manifest.
-SUPPORTED_INPUTS = {
-    'core': '1132fd7348ffe3d32352b1f4f91e3e80ebe3c9773efb7f4e77d2ca03ae030755',
-    'utils': '6a033458fbba03471a32d3e55800f9da2cbf198cbfd42bb6af17cb0add8f13a5',
+# Exact, paired post-CarPlay/AA 1.0.27 input identities. Firmware/model labels
+# are informational only. Never add a hash without inspecting its private ABI.
+PROFILES = {
+    'ev6-may-2026': {
+        'core': '1132fd7348ffe3d32352b1f4f91e3e80ebe3c9773efb7f4e77d2ca03ae030755',
+        'utils': '6a033458fbba03471a32d3e55800f9da2cbf198cbfd42bb6af17cb0add8f13a5',
+        'setup_symbol': 0x10ed0, 'screen_create': 0x14515,
+        'core_sites': (0x12430, 0x11718, 0xd8fa, 0xf6be, 0xf75a),
+        'teardown_call': '28464946fdf7e7fb',
+        'handled_teardown': 0xf6df, 'bridge_plt': 0x67e0,
+        'private_core': (0xf015, 0x14481, 0xd8e1),
+        'utils_sites': (0x3708, 0x3c54, 0x41dc, 0x42a0),
+        'stock_start': 0x4145, 'dlsym_plt': 0x33fc,
+    },
+    'k5-september-2026': {
+        'core': 'cf830c64e41af69430873a9f981782da55c8e65e40e7045b7af6ce77da5bbcc3',
+        'utils': 'a06339351dcd9362d04e90ac1ec249bb57e907e410704dc97d7e4e83a1f5baa8',
+        'setup_symbol': 0x10f58, 'screen_create': 0x1459d,
+        'core_sites': (0x124b8, 0x117a0, 0xd97a, 0xf766, 0xf802),
+        'teardown_call': '28464946fdf7d3fb',
+        'handled_teardown': 0xf787, 'bridge_plt': 0x67e0,
+        'private_core': (0xf095, 0x14509, 0xd961),
+        'utils_sites': (0x13e30, 0x1437c, 0x14904, 0x149c8),
+        'stock_start': 0x1486d, 'dlsym_plt': 0x139c4,
+    },
 }
+
+
+def profile_for_input(source: bytes, kind: str) -> str:
+    if kind not in LIBRARIES:
+        raise ValueError('Unknown patch kind')
+    digest = hashlib.sha256(source).hexdigest()
+    for name, profile in PROFILES.items():
+        if digest == profile[kind]:
+            return name
+    raise ValueError(f'Unsupported {kind} input: exact reviewed library required (SHA-256 {digest})')
+
+
+def receiver_profile(receiver: Path) -> str:
+    names = {profile_for_input((receiver / filename).read_bytes(), kind)
+             for kind, filename in LIBRARIES.items()}
+    if len(names) != 1:
+        raise ValueError('Mixed receiver profiles: Core and Utils must be a reviewed pair')
+    return names.pop()
 
 
 class Elf:
@@ -57,6 +95,39 @@ class Elf:
         if self.data[at:at+len(expected)] != expected:
             raise ValueError(f'Unexpected instructions at {address:#x}')
 
+    def plt_entry(self, name: str) -> int:
+        # Android's ARM gold PLT has a 20-byte resolver followed by 12-byte
+        # entries in .rel.plt order. Validate the layout before using it.
+        strings = self.sections[self.shstr]
+        table = self.data[strings[4]:strings[4]+strings[5]]
+        named = {table[x[0]:table.index(b'\0', x[0])].decode('ascii'): x
+                 for x in self.sections}
+        plt, rel = named['.plt'], named['.rel.plt']
+        if rel[1] != 9 or rel[9] != 8 or plt[5] != 20 + (rel[5]//8)*12:
+            raise ValueError('Unsupported ARM PLT layout')
+        dynsym = self.sections[rel[6]]
+        dynstr = self.sections[dynsym[6]]
+        names = self.data[dynstr[4]:dynstr[4]+dynstr[5]]
+        matches = []
+        for i in range(rel[5]//8):
+            _, info = struct.unpack_from('<II', self.data, rel[4]+i*8)
+            at = struct.unpack_from('<I', self.data, dynsym[4]+(info>>8)*16)[0]
+            if info & 255 == 22 and names[at:names.index(b'\0',at)].decode('ascii') == name:
+                matches.append(plt[3]+20+i*12)
+        if len(matches) != 1:
+            raise ValueError(f'Missing or ambiguous PLT entry: {name}')
+        return matches[0]
+
+
+def thumb_bl_destination(data: bytes, offset: int, address: int) -> int:
+    h1,h2 = struct.unpack_from('<HH', data, offset)
+    if h1 & 0xf800 != 0xf000 or h2 & 0xd000 != 0xd000:
+        raise ValueError('Expected Thumb BL')
+    sign=(h1>>10)&1
+    displacement=(sign<<24)|((1^((h2>>13)&1)^sign)<<23)|((1^((h2>>11)&1)^sign)<<22)|((h1&0x3ff)<<12)|((h2&0x7ff)<<1)
+    if sign: displacement-=1<<25
+    return address+4+displacement
+
 
 def branch(source: int, destination: int) -> bytes:
     displacement = destination-source-4
@@ -96,17 +167,15 @@ def gate_image(path: Path):
 
 
 def patch(source: bytes, kind: str, gate: bytearray, symbols: dict[str,int]) -> bytes:
-    if kind not in SUPPORTED_INPUTS:
-        raise ValueError('Unknown patch kind')
-    if hashlib.sha256(source).hexdigest() != SUPPORTED_INPUTS[kind]:
-        raise ValueError(f'Unsupported {kind} input: exact reviewed library required')
+    profile = PROFILES[profile_for_input(source, kind)]
     elf = Elf(source)
     loads = [p for p in elf.ph if p[0] == 1]
     if len(loads) != 2 or loads[0][1:3] != (0, 0):
         raise ValueError('Unsupported or already-extended library')
-    # These private ABIs are the inspected May 2026 build, not a universal firmware patch.
+    # These private ABIs are specific to the exact reviewed input.
     if kind == 'core':
-        if elf.symbol('AirPlayReceiverSessionSetup') & ~1 != 0x10ed0:
+        if (elf.symbol('AirPlayReceiverSessionSetup') & ~1 != profile['setup_symbol']
+                or elf.symbol('AirPlayReceiverSessionScreen_Create') != profile['screen_create']):
             raise ValueError('Unsupported receiver ABI')
         candidates = [i for i in range(0, loads[0][4]-16, 2)
                       if source[i+4:i+16] == bytes.fromhex('079b0546002b45d1d9f80400')]
@@ -114,38 +183,57 @@ def patch(source: bytes, kind: str, gate: bytearray, symbols: dict[str,int]) -> 
             raise ValueError('Info call is not unique')
         info = candidates[0]
         # Check the branch against its original target by decoding Thumb BL.
-        h1,h2 = struct.unpack_from('<HH', source, info)
-        if h1 & 0xf800 != 0xf000 or h2 & 0xd000 != 0xd000:
-            raise ValueError('Info call is not stock BL')
-        sign=(h1>>10)&1
-        displacement=(sign<<24)|((1^((h2>>13)&1)^sign)<<23)|((1^((h2>>11)&1)^sign)<<22)|((h1&0x3ff)<<12)|((h2&0x7ff)<<1)
-        if sign: displacement-=1<<25
-        if info+4+displacement != elf.symbol('AirPlayCopyServerInfo') & ~1:
+        if thumb_bl_destination(source, info, info) != elf.symbol('AirPlayCopyServerInfo') & ~1:
             raise ValueError('Info call already intercepted')
-        setup, stream = 0x12430, 0x11718
-        idle, teardown, teardown_session = 0xd8fa, 0xf6be, 0xf75a
+        if elf.plt_entry('ScreenStreamSetWidthHeight') != profile['bridge_plt']:
+            raise ValueError('Unexpected receiver bridge PLT')
+        setup, stream, idle, teardown, teardown_session = profile['core_sites']
         elf.expect(setup, bytes.fromhex('dff8f0077844'))
         elf.expect(stream+2, bytes.fromhex('78440668322e'))
         elf.expect(idle, bytes.fromhex('00f5b6500679'))
         elf.expect(teardown, bytes.fromhex('acf1640e'))
-        elf.expect(teardown_session, bytes.fromhex('28464946fdf7e7fb'))
+        elf.expect(teardown_session, bytes.fromhex(profile['teardown_call']))
+        derive, cleanup, idle_update = profile['private_core']
+        elf.expect(derive & ~1, bytes.fromhex('f0b5d0f8e41387b0'))
+        elf.expect(cleanup & ~1, bytes.fromhex('10b50446d0f8f002'))
+        elf.expect(idle_update & ~1, bytes.fromhex('2de9f04fd0f8ec33'))
         # Literal references are resolved from the input, never from another module's ASLR address.
         literal = ((stream+4)&~3) + (struct.unpack_from('<H', source, stream)[0]&255)*4
         category = (struct.unpack_from('<i', source, literal)[0]+stream+6)&0xffffffff
-        table = [elf.symbol('AirPlayCopyServerInfo'),info+5,0x67e0,category,
-                 setup+7,stream+5,stream+13,idle+7,0xf6df,teardown+5,teardown_session+5]
+        # Both logging paths must load the same category; the gate replays it.
+        setup_literal = ((setup+4)&~3) + (struct.unpack_from('<H', source, setup+2)[0]&0xfff)
+        setup_category = (struct.unpack_from('<i', source, setup_literal)[0]+setup+8)&0xffffffff
+        if setup_category != category:
+            raise ValueError('Setup and stream log categories differ')
+        table = [elf.symbol('AirPlayCopyServerInfo'),info+5,profile['bridge_plt'],category,
+                 setup+7,stream+5,stream+13,idle+7,profile['handled_teardown'],teardown+5,teardown_session+5]
         sites = [(info,'info_gate',4),(setup,'setup_gate',6),(stream,'stream_gate',4),
                  (idle,'idle_gate',6),(teardown,'teardown_gate',4),
                  (teardown_session,'teardown_session_gate',4)]
     elif kind == 'utils':
-        if elf.symbol('ScreenStreamProcessData') & ~1 != 0x3c54:
+        bridge, process, start, stop = profile['utils_sites']
+        if (elf.symbol('ScreenStreamProcessData') & ~1 != process
+                or elf.symbol('ScreenStreamSetWidthHeight') & ~1 != bridge
+                or elf.symbol('ScreenStreamStart') & ~1 != start
+                or elf.symbol('ScreenStreamStop') & ~1 != stop
+                or elf.symbol('TccCarPlayScreenInternal_StartScreenStream') != profile['stock_start']):
             raise ValueError('Unsupported screen ABI')
-        elf.expect(0x3708,bytes.fromhex('c1610262'))
-        elf.expect(0x3c54,bytes.fromhex('2de9f04f'))
-        elf.expect(0x42a0,bytes.fromhex('10b50446'))
-        elf.expect(0x41dc,bytes.fromhex('08b5'))
-        table = [0x33fc,0x4145,0x41e3,0x42a5,0x3c59,0,0]
-        sites = [(0x3708,'bridge_gate',4),(0x3c54,'process_gate',4),(0x41dc,'start_gate',6),(0x42a0,'stop_gate',4)]
+        elf.expect(bridge, bytes.fromhex('c1610262'))
+        elf.expect(process, bytes.fromhex('2de9f04f'))
+        elf.expect(stop, bytes.fromhex('10b50446'))
+        elf.expect(start, bytes.fromhex('08b5'))
+        if thumb_bl_destination(source, elf.offset(start+2), start+2) != profile['stock_start'] & ~1:
+            raise ValueError('Unexpected screen start call')
+        if elf.plt_entry('dlsym') != profile['dlsym_plt']:
+            raise ValueError('Unexpected screen resolver PLT')
+        table = [profile['dlsym_plt'],profile['stock_start'],start+7,stop+5,process+5,0,0]
+        sites = [(bridge,'bridge_gate',4),(process,'process_gate',4),(start,'start_gate',6),(stop,'stop_gate',4)]
+    # In particular, a valid ELF mapping isn't enough: every overwritten byte
+    # must belong to an executable section, not dynstr/relocations/data.
+    for site, _, size in sites:
+        if not any(s[2] & 4 and s[3] <= site and site+size <= s[3]+s[5]
+                   for s in elf.sections):
+            raise ValueError(f'Hook outside executable section: {site:#x}')
     base = (max(len(source),max(p[2]+p[5] for p in loads))+4095)&~4095
     count=elf.phnum+1; code=base+count*32
     table_address=code+symbols['gate_table']
@@ -227,23 +315,42 @@ def packaged_image(archive: zipfile.ZipFile, kind: str, source: bytes, gate_elf:
     except (FileNotFoundError, KeyError, IndexError, struct.error) as exc:
         raise ValueError(f'Missing or invalid {kind} gate: {exc}') from exc
 
-    data = _member(archive, f'files/{kind}.delta', 20 + 1024*8 + len(expected))
+    rows = _member(archive, 'files/inputs', 4096).splitlines()
+    records = {}
+    outputs = set()
+    for row in rows:
+        parts = row.split(b'|')
+        if (len(parts) != 3 or parts[0] not in (b'core', b'utils')
+                or any(len(h) != 32 or any(c not in b'0123456789abcdef' for c in h)
+                       for h in parts[1:])):
+            raise ValueError('Invalid files/inputs identity')
+        name, before, after = parts
+        key, output = (name, before), (name, after)
+        if key in records or output in outputs or before == after:
+            raise ValueError('Ambiguous files/inputs identity')
+        records[key] = after
+        outputs.add(output)
+    if set(records) & outputs:
+        raise ValueError('Overlapping input and output identities')
+    identity = fingerprint(source)
+    key = kind.encode(), identity.encode()
+    if records.get(key) != fingerprint(expected).encode():
+        raise ValueError(f'Invalid files/inputs identity for {kind}')
+    count = sum(name == kind.encode() for name, _ in records)
+    filename = f'files/{kind}.delta' if count == 1 else f'files/{kind}.{identity}.delta'
+    data = _member(archive, filename, 20 + 1024*8 + len(expected))
     image = _apply_delta(memoryview(data), source, len(expected))
     if kind == 'core':
         # These inputs map code at its file offset. Check independently of patch()'s site list.
         code = len(image) - len(gate)
-        for site, name in ((0xd8fa, 'idle_gate'), (0xf6be, 'teardown_gate'),
-                           (0xf75a, 'teardown_session_gate')):
+        _, _, idle, teardown, session = PROFILES[profile_for_input(source, kind)]['core_sites']
+        for site, name in ((idle, 'idle_gate'), (teardown, 'teardown_gate'),
+                           (session, 'teardown_session_gate')):
             target = symbols.get(name, -1)
             if not 0 <= target < len(gate) or image[site:site+4] != branch(site, code + target):
                 raise ValueError(f'Expected branch at {site:#x} to {name}')
     if image != expected:
         raise ValueError(f'Packaged {kind} differs from the current patch')
-    rows = _member(archive, 'files/inputs', 256).splitlines(keepends=True)
-    identity = f'{kind}|{fingerprint(source)}|{fingerprint(image)}\n'.encode('ascii')
-    names = {row.partition(b'|')[0] for row in rows}
-    if len(names) != len(rows) or not names <= {b'core', b'utils'} or identity not in rows:
-        raise ValueError(f'Invalid files/inputs identity for {kind}')
     return image
 
 
@@ -251,6 +358,7 @@ if __name__ == '__main__':
     import sys
 
     package, receiver, build = map(Path, sys.argv[1:])
+    receiver_profile(receiver)
     with zipfile.ZipFile(package) as archive:
         for kind, library in LIBRARIES.items():
             packaged_image(archive, kind, (receiver/library).read_bytes(), build/f'{kind}.elf')

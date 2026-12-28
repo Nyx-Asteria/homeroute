@@ -1,5 +1,6 @@
 """Execute ARM gates from the current install ZIP: python tests/test_gates.py (requires Unicorn)."""
 import configparser
+import os
 from pathlib import Path
 import struct
 import sys
@@ -18,7 +19,7 @@ try:
     )
 except ImportError as error:
     raise RuntimeError('Unicorn is required; use the test-only .local/testdeps environment') from error
-from native_patch import Elf, gate_image, packaged_image
+from native_patch import Elf, gate_image, packaged_image, PROFILES, receiver_profile
 
 REGS = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
         UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
@@ -106,7 +107,9 @@ class GateTests(unittest.TestCase):
         metadata.read(ROOT / 'package/NEMESIS.data', encoding='utf-8')
         identity = metadata['nemesis']
         package = ROOT / 'dist' / f'{identity["id"]}-{identity["package-version"]}.zip'
-        inputs = {kind: (ROOT / '.local/car' / f'libCarPlay{kind.title()}.so',
+        receiver = Path(os.environ.get("EHR_RECEIVER_DIR", ROOT / ".local/car"))
+        cls.profile = PROFILES[receiver_profile(receiver)]
+        inputs = {kind: (receiver / f'libCarPlay{kind.title()}.so',
                          ROOT / '.local/build' / f'{kind}.elf') for kind in ('core', 'utils')}
         required = [package, *inputs['core'], *inputs['utils']]
         missing = [str(path) for path in required if not path.is_file()]
@@ -138,13 +141,14 @@ class GateTests(unittest.TestCase):
         before = m.registers()
         expected = bytearray(m.uc.mem_read(OBJECT, 256))
         struct.pack_into('<II', expected, 0x1c, 1920, 720)
-        m.run(0x3708, {RETURN})
+        m.run(self.profile["utils_sites"][0], {RETURN})
         self.assertEqual(m.registers(), before)
         self.assertEqual(m.uc.mem_read(OBJECT, 256), expected)
         self.assertEqual(m.calls, [])
 
     def test_primary_video_prologues_match_stock_exactly(self):
-        for site, resume in [(0x41dc, 0x41e2), (0x42a0, 0x42a4), (0x3c54, 0x3c58)]:
+        _, process, start, stop = self.profile["utils_sites"]
+        for site, resume in [(start, start+6), (stop, stop+4), (process, process+4)]:
             with self.subTest(site=hex(site)):
                 machines = [self.machine('utils', original=value) for value in (True, False)]
                 for m in machines:
@@ -156,7 +160,7 @@ class GateTests(unittest.TestCase):
                         self.assertEqual(cpu.get(13), STACK - 8)
                         self.assertEqual(cpu.words(STACK - 8, 2), (args[3], RETURN | 1))
                         cpu.external_return(0x7351)
-                    m.run(site, {resume}, {0x4144: stock_start})
+                    m.run(site, {resume}, {self.profile["stock_start"] & ~1: stock_start})
                 stock, gated = machines
                 # LR/r12 are call scratch; the original saved LR and complete stack must match.
                 self.assertEqual(gated.registers()[:12], stock.registers()[:12])
@@ -168,12 +172,14 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(gated.calls, stock.calls)
 
     def test_secondary_dispatch_and_missing_symbols(self):
-        for site, symbol in [(0x3708, 'ehr_dispatch'), (0x41dc, 'ehr_screen_start'),
-                             (0x42a0, 'ehr_screen_stop'), (0x3c54, 'ehr_screen_process')]:
+        bridge, process, start, stop = self.profile['utils_sites']
+        lookup_plt = self.profile['dlsym_plt']
+        for site, symbol in [(bridge, 'ehr_dispatch'), (start, 'ehr_screen_start'),
+                             (stop, 'ehr_screen_stop'), (process, 'ehr_screen_process')]:
             for available in (True, False):
                 with self.subTest(symbol=symbol, available=available):
                     m = self.machine('utils')
-                    m.set(0, 1 if site == 0x3708 else OBJECT)
+                    m.set(0, 1 if site == bridge else OBJECT)
                     m.put(OBJECT + 8, 1)
                     args = m.registers()
                     state = bytes(m.uc.mem_read(OBJECT, 256))
@@ -190,14 +196,14 @@ class GateTests(unittest.TestCase):
                         self.assertEqual(cpu.get(14), RETURN | 1)
                         self.assertEqual(cpu.uc.mem_read(STACK, 256), stack)
                         cpu.external_return(0x7654)
-                    m.run(site, {RETURN}, {0x33fc: lookup, HANDLER: handler})
-                    expected = 0x7654 if available else (0 if site == 0x3708 else 0xffffe5d4)
+                    m.run(site, {RETURN}, {lookup_plt: lookup, HANDLER: handler})
+                    expected = 0x7654 if available else (0 if site == bridge else 0xffffe5d4)
                     self.assertEqual(m.get(0), expected)
                     self.assertEqual(m.registers()[4:12], args[4:12])
                     self.assertEqual(m.get(13), STACK)
                     self.assertEqual(m.uc.mem_read(STACK, 256), stack)
                     self.assertEqual(m.uc.mem_read(OBJECT, 256), state)
-                    self.assertEqual(m.calls, [0x33fc, HANDLER] if available else [0x33fc])
+                    self.assertEqual(m.calls, [lookup_plt, HANDLER] if available else [lookup_plt])
 
     def test_core_info_original_result_and_arguments(self):
         original, revised, table = self.images['core']
@@ -234,7 +240,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual(cpu.words(cpu.get(2), 2), (0x10203040, 0x50607080))
             self.assertEqual(cpu.get(13) % 8, 0)
             cpu.external_return(0xdead)
-        m.run(0x12430, {table[4] & ~1}, {table[2] & ~1: bridge})
+        m.run(self.profile["core_sites"][0], {table[4] & ~1}, {table[2] & ~1: bridge})
         before[0] = table[3]
         self.assertEqual(m.registers(), before)
         self.assertEqual(m.uc.mem_read(STACK, 256), stack)
@@ -254,7 +260,7 @@ class GateTests(unittest.TestCase):
                                      (before[11], before[7], 0x50607080, before[10]))
                     self.assertEqual(cpu.get(13) % 8, 0)
                     cpu.external_return(handled)
-                destination = m.run(0x11718, {table[5] & ~1, table[6] & ~1},
+                destination = m.run(self.profile["core_sites"][1], {table[5] & ~1, table[6] & ~1},
                                     {table[2] & ~1: bridge})
                 self.assertEqual(destination, table[6 if handled else 5] & ~1)
                 before[0] = handled if handled else table[3]
@@ -281,8 +287,10 @@ class GateTests(unittest.TestCase):
                     m.put(OBJECT + 0x3ec, main)
                     m.put(OBJECT + 0xaa4, alt)
                     m.uc.mem_write(OBJECT + 0x16c4, bytes([primary]))
-                stock.run(0xd8e0, {0xd910})
-                gated.run(0xd8e0, {0xd910}, {bridge_address: self._idle_bridge(OBJECT, registered)})
+                entry = self.profile["private_core"][2] & ~1
+                resume = entry + 0x30
+                stock.run(entry, {resume})
+                gated.run(entry, {resume}, {bridge_address: self._idle_bridge(OBJECT, registered)})
                 stock_idle = not (main or alt or primary)
                 self.assertEqual(stock.words(stock.get(13) + 0x1c, 1), (int(stock_idle),))
                 self.assertEqual(gated.words(gated.get(13) + 0x1c, 1), (int(stock_idle and not registered),))
@@ -290,8 +298,9 @@ class GateTests(unittest.TestCase):
 
     def test_core_idle_screen_preserves_primary_flag_and_counts_owner(self):
         table = self.images['core'][2]
-        self.assertEqual(table[7], 0xd901)
-        site, resume = 0xd8fa, table[7] & ~1
+        site = self.profile["core_sites"][2]
+        self.assertEqual(table[7], site+7)
+        resume = table[7] & ~1
         bridge_address = table[2] & ~1
         flag = OBJECT + 0x16c4
         # Distinguish the original load base from the callback's r10 argument.
@@ -319,8 +328,9 @@ class GateTests(unittest.TestCase):
 
     def test_core_teardown_resumes_stock_unless_owner_handles_type_111(self):
         table = self.images['core'][2]
-        self.assertEqual(table[8:10], [0xf6df, 0xf6c3])
-        site, handled_resume, stock_resume = 0xf6be, table[8] & ~1, table[9] & ~1
+        site = self.profile["core_sites"][3]
+        self.assertEqual(table[8:10], [self.profile["handled_teardown"], site+5])
+        handled_resume, stock_resume = table[8] & ~1, table[9] & ~1
         bridge_address = table[2] & ~1
         for stream_type, response in ((111, 1), (111, 0), (110, 1), (112, 1)):
             with self.subTest(stream_type=stream_type, response=response):
@@ -349,8 +359,9 @@ class GateTests(unittest.TestCase):
 
     def test_core_full_teardown_always_replays_stock_arguments(self):
         table = self.images['core'][2]
-        self.assertEqual(table[10], 0xf75f)
-        site, resume = 0xf75a, table[10] & ~1
+        site = self.profile["core_sites"][4]
+        self.assertEqual(table[10], site+5)
+        resume = table[10] & ~1
         bridge_address = table[2] & ~1
         nzcvq = 0xf8000000
         flags = 0xa8000000

@@ -218,6 +218,43 @@ with Path(sys.argv[3]).open("xb") as output: output.write(payload)
                 self.assertEqual(source.read_bytes(),before)
                 self.assertEqual(target.read_bytes(),after)
 
+    def test_patch_wrapper_selects_exact_delta_from_multiple_profiles(self):
+        source,target,before,after=self.patch_fixture()
+        extra_before, extra_after = b'other core original', b'other core patched'
+        files = self.path/'files'
+        first = hashlib.md5(before).hexdigest()
+        second = hashlib.md5(extra_before).hexdigest()
+        (files/'core.delta').rename(files/f'core.{first}.delta')
+        (files/f'core.{second}.delta').write_bytes(extra_after)
+        with (files/'inputs').open('a') as out:
+            out.write(f'core|{second}|{hashlib.md5(extra_after).hexdigest()}\n')
+        for original, expected, digest in ((before,after,first), (extra_before,extra_after,second)):
+            with self.subTest(digest=digest):
+                source.write_bytes(original)
+                result=self.run_script('package/bin/patch','core',self.posix(source),self.posix(target))
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertEqual(source.read_bytes(),original)
+                self.assertEqual(target.read_bytes(),expected)
+                self.assertEqual(json.loads((self.path/'apply-calls.json').read_text())[0],
+                                 f'./files/core.{digest}.delta')
+                target.unlink()
+                source.write_bytes(expected)
+                self.assertEqual(self.run_script('package/bin/patch','core',self.posix(source),
+                                                 self.posix(target)).returncode,10)
+                self.assertFalse(target.exists())
+
+    def test_patch_wrapper_rejects_malformed_or_ambiguous_profile(self):
+        source,target,before,after=self.patch_fixture()
+        manifest=self.path/'files/inputs'
+        baseline=manifest.read_text()
+        for extra in (baseline.splitlines()[0], 'core|bad|bad', baseline.splitlines()[0]+'|extra'):
+            with self.subTest(extra=extra):
+                manifest.write_text(baseline+extra+'\n')
+                result=self.run_script('package/bin/patch','core',self.posix(source),self.posix(target))
+                self.assertNotEqual(result.returncode,0)
+                self.assertFalse(target.exists())
+                self.assertFalse((self.path/'apply-calls.json').exists())
+
     def test_patch_wrapper_refuses_unknown_input_without_applying(self):
         for kind in ('core','utils'):
             with self.subTest(kind=kind):
