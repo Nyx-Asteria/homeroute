@@ -49,11 +49,13 @@ def stage_package(source, destination, legal_dir):
 
 
 
-def stage_ccnc_variant(destination, certificate):
+def stage_ccnc_variant(destination, certificate, version="1.0.2-ccnc.1"):
     """Preserve the stock package and gates; omit only the factory Home patch."""
     import re
     if not re.fullmatch(r'[0-9a-f]{64}', certificate):
         raise ValueError('A verified widget certificate is required')
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2,3}(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?', version):
+        raise ValueError('Invalid ccNC test package version')
     metadata = destination/'NEMESIS.data'
     text = metadata.read_text(encoding='utf8')
     text = re.sub(r'(?ms)^\[patch\.1\]\n.*?(?=^\[patch\.2\])', '', text)
@@ -62,7 +64,7 @@ def stage_ccnc_variant(destination, certificate):
     for index in (2, 3, 4):
         text = text.replace(f'[patch.{index}]', f'[patch.{index-1}]')
     text = text.replace('name=HomeRoute\n', 'name=HomeRoute (ccNC)\n')
-    text = text.replace('package-version=1.0.1', 'package-version=1.0.2-ccnc.1')
+    text = text.replace('package-version=1.0.1', f'package-version={version}')
     text = re.sub(r'(?m)^short-desc=.*$', 'short-desc="CarPlay navigation as a ccNC Home widget."', text)
     text = re.sub(r'(?m)^detailed-desc=.*$', 'detailed-desc="Requires the matching signed HomeRoute widget APK and ccNC live-widget test build. Uses the existing CarPlay map receiver; no stock Launcher patch. By distantsoil; ccNC bridge by Nyx-Asteria."', text)
     text = re.sub(r'(?m)^changelog=.*$', 'changelog="Experimental ccNC surface transport."', text)
@@ -88,6 +90,7 @@ def main():
     parser.add_argument('--sdk', type=Path, default=os.environ.get('ANDROID_HOME'))
     parser.add_argument('--ffmpeg-archive', type=Path)
     parser.add_argument('--ccnc-apk', type=Path, help='verified, signed API 19 companion APK; skip stock launcher hooking')
+    parser.add_argument('--ccnc-version', default='1.0.2-ccnc.1', help='version for the ccNC variant only')
     parser.add_argument('--bak', type=Path, default=Path(os.environ.get('TEMP', os.environ.get('TMPDIR', '/tmp')))/'bak')
     parser.add_argument('--nemesis', type=Path, default=ROOT.parent/'hmg_nemesis')
     args=parser.parse_args()
@@ -95,7 +98,7 @@ def main():
     stage_package(ROOT/'package', PACKAGE, ROOT)
     certificate = verify_widget(args.ccnc_apk, args.sdk) if args.ccnc_apk else None
     if certificate:
-        stage_ccnc_variant(PACKAGE, certificate)
+        stage_ccnc_variant(PACKAGE, certificate, args.ccnc_version)
     clang=args.ndk/'bin/clang.exe'
     lld=args.ndk/'bin/ld.lld.exe'
     arm=['--target=armv7a-linux-androideabi19','-mthumb','-Os','-Wall','-Wextra','-Werror','-fno-stack-protector']

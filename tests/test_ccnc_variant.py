@@ -17,16 +17,18 @@ class CcncVariantTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             destination=Path(temp)/'package'
             stage_package(ROOT/'package',destination,ROOT)
-            stage_ccnc_variant(destination,'a'*64)
+            stage_ccnc_variant(destination,'a'*64,'1.0.2.1001')
             meta=configparser.ConfigParser(interpolation=None)
             meta.read(destination/'NEMESIS.data')
             self.assertEqual(meta['nemesis']['id'],'homeroute')
+            self.assertEqual(meta['nemesis']['package-version'],'1.0.2.1001')
             self.assertIn('!projection.carplay-ultra',meta['nemesis']['depends'])
             self.assertIn('projection.carplay-aa@>=1.0.27',meta['nemesis']['depends'])
             self.assertEqual([meta[f'patch.{i}']['target'] for i in (1,2,3)],
                              ['/system/app/HKMC_DiPO.odex','/system/lib/libCarPlayCore.so','/system/lib/libCarPlayUtils.so'])
             self.assertNotIn('patch.4',meta)
             with self.assertRaises(ValueError): stage_ccnc_variant(destination,'not-a-pin')
+            with self.assertRaises(ValueError): stage_ccnc_variant(destination,'a'*64,'../../oops')
     def test_pinned_source_safely_generated(self):
         path=ROOT/'native/java/ev/homeroutes/CcncAccess.java'
         before=path.read_text()
