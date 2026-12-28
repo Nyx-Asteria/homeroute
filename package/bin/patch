@@ -1,0 +1,26 @@
+#!/system/bin/sh
+# NEMESIS supplies the preceding package's output; never edit its source.
+kind=$1
+source=$2
+target=$3
+case "$kind" in core|utils) ;; *) print -r -- "HomeRoute: unknown patch"; exit 1 ;; esac
+before=
+after=
+while IFS='|' read -r name old new; do
+    if [ "$name" = "$kind" ]; then before=$old; after=$new; break; fi
+done < ./files/inputs
+[ -n "$before" ] && [ -n "$after" ] || exit 1
+hash=$(md5 "$source") || exit 1
+matched=
+for word in $hash; do
+    [ "$word" = "$after" ] && exit 10
+    [ "$word" = "$before" ] && matched=1
+done
+[ "$matched" = 1 ] || { print -r -- "HomeRoute: unsupported $kind input; refusing changes"; exit 1; }
+./bin/apply "./files/$kind.delta" "$source" "$target" || exit 1
+if hash=$(md5 "$target"); then
+    for word in $hash; do [ "$word" = "$after" ] && exit 0; done
+fi
+rm -f "$target"
+print -r -- "HomeRoute: output validation failed"
+exit 1

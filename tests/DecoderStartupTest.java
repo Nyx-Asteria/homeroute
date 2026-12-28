@@ -1,0 +1,708 @@
+package ev.homeroutes;
+
+import android.content.Context;
+import android.graphics.SurfaceTexture;
+import android.opengl.EGL14;
+import android.opengl.GLES20;
+import android.os.Binder;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.SystemProperties;
+import android.util.Log;
+import android.view.Surface;
+import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** Production Java control flow with explicit JNI/EGL doubles; not native decode or graphics proof. */
+public final class DecoderStartupTest {
+    private static final byte[] CSD={0,0,0,1,0x67,0x42,0,0,0,1,0x68,0x12};
+    private static final byte[] NAL={2,0x65,0x22};
+    private final Context context=new Context();
+    private final Video video=new Video(context);
+    private final Handler gl;
+
+    private DecoderStartupTest() throws Exception {
+        gl=(Handler)get(Video.class,video,"gl");
+        set(Bridge.class,null,"video",video);
+        SystemProperties.values.put("sys.ehr.status","loaded");
+    }
+    private static void check(boolean value, String message) {
+        if (!value) throw new AssertionError(message);
+    }
+    private static Object get(Class<?> type, Object object, String name) throws Exception {
+        Field field=type.getDeclaredField(name); field.setAccessible(true); return field.get(object);
+    }
+    private static void set(Class<?> type, Object object, String name, Object value) throws Exception {
+        Field field=type.getDeclaredField(name); field.setAccessible(true); field.set(object,value);
+    }
+    private static long start() throws Exception {
+        Method method=Bridge.class.getDeclaredMethod("started"); method.setAccessible(true);
+        return (Long)method.invoke(null);
+    }
+    private void initialize() throws Exception {
+        gl.take().run();
+        check((Boolean)get(Video.class,video,"initialized"),"Renderer startup failed");
+        check(DecoderFixture.live.isEmpty(),"Allocation probe leaked");
+    }
+    private void status(String expected) {
+        check(expected.equals(SystemProperties.values.get("sys.ehr.java")),"Wrong retained failure stage");
+        check("loaded".equals(SystemProperties.values.get("sys.ehr.status")),"Java failure masked native status");
+    }
+    private int send(final long session, final boolean first) throws Exception {
+        return send(session,first,800,480);
+    }
+    private int send(final long session, final boolean first, final int width, final int height) throws Exception {
+        final ByteBuffer header=ByteBuffer.wrap(CSD), packet=ByteBuffer.wrap(NAL);
+        final AtomicInteger result=new AtomicInteger(Integer.MIN_VALUE);
+        final AtomicReference<Throwable> error=new AtomicReference<Throwable>();
+        Thread producer=new Thread(new Runnable() { public void run() {
+            try { result.set(video.frame(header,packet,1,width,height,first,session)); }
+            catch (Throwable failure) { error.set(failure); }
+        }},"decoder-packet-producer");
+        producer.setDaemon(true); producer.start();
+        Runnable input=gl.take();
+        check(producer.isAlive(),"Native owner was released before input ran");
+        try { input.run(); } finally { producer.join(2000); }
+        check(!producer.isAlive(),"Native buffer owner left blocked");
+        check(error.get() == null,"Frame producer failed: "+error.get());
+        check(header.position() == 0 && packet.position() == 0,"Borrowed input buffers were consumed");
+        check(get(Video.class,video,"header") == null && get(Video.class,video,"packet") == null,
+            "Borrowed buffers retained after native callback returned");
+        return result.get();
+    }
+    private static final class Owner extends Binder {
+        final List<String> events=new ArrayList<String>();
+        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+            data.enforceInterface(HomeSurface.TOKEN);
+            events.add(data.readInt()+":"+(data.readInt()!=0)); return true;
+        }
+        void expect(String... values) {
+            check(events.equals(Arrays.asList(values)),"Wrong owner visibility: "+events);
+        }
+    }
+    private Surface register(Owner owner, int serial) throws Exception {
+        Surface surface=new Surface(); Parcel data=Parcel.obtain();
+        try {
+            data.writeInterfaceToken(HomeSurface.TOKEN); data.writeInt(serial); data.writeStrongBinder(owner);
+            data.writeInt(800); data.writeInt(480); data.writeInt(1); surface.writeToParcel(data,0);
+            IBinder service=(IBinder)get(Bridge.class,null,"service");
+            check(service.transact(1,data,null,0),"Surface registration rejected");
+        } finally { data.recycle(); }
+        return surface;
+    }
+    private void unavailable(boolean linkage) throws Exception {
+        set(Bridge.class,null,"loaded",true);
+        DecoderFixture.unavailable=!linkage; DecoderFixture.missingSymbol=linkage;
+        gl.take().run();
+        check(DecoderFixture.readyCalls == 0 && !(Boolean)get(Video.class,video,"initialized"),
+            "Unavailable decoder reported native readiness");
+        check(EGL14.initializations == 0,"Graphics allocated before decoder availability was checked");
+        status("Software decoder allocation failed");
+        long session=start();
+        for (int i=0;i<3;i++) check(send(session,true) == -1,"Unavailable decoder accepted frame");
+        check(DecoderFixture.creates == 1 && DecoderFixture.live.isEmpty(),"Frame-time allocation loop or leak");
+        check(Log.errors == 1,"Unavailable decoder logged repeatedly");
+    }
+    private void ready() throws Exception {
+        set(Bridge.class,null,"loaded",true);
+        initialize();
+        check(DecoderFixture.readyCalls == 1 && DecoderFixture.creates == 1 && DecoderFixture.destroys == 1,
+            "Native readiness did not follow real probe allocation and release");
+        check(Log.errors == 0,"Successful initialization logged a failure");
+    }
+    private void probeRelease() throws Exception {
+        set(Bridge.class,null,"loaded",true); DecoderFixture.rejectDestroy=true;
+        gl.take().run();
+        check(DecoderFixture.readyCalls == 0 && DecoderFixture.destroys == 1,"Failed probe release enabled native receiver");
+        check(EGL14.initializations == 0,"Failed probe release continued startup");
+        status("Software decoder release failed");
+    }
+    private void graphics() throws Exception {
+        set(Bridge.class,null,"loaded",true); GLES20.failFragment=true;
+        gl.take().run();
+        check(DecoderFixture.readyCalls == 0 && DecoderFixture.live.isEmpty(),"GL failure enabled receiver or leaked probe");
+        check(GLES20.deletedShaders == 2,"Partial shader setup leaked");
+        check(EGL14.destroyedSurfaces == 1 && EGL14.destroyedContexts == 1 && EGL14.terminations == 0,
+            "Partial graphics startup was not released");
+        status("GL initialization failed");
+    }
+    private void allocation() throws Exception {
+        initialize(); long session=start(); DecoderFixture.unavailable=true;
+        check(send(session,true) == -1,"Session decoder allocation failure accepted");
+        int attempts=DecoderFixture.creates;
+        for (int i=0;i<3;i++) check(send(session,true) == -1,"Failed session retried");
+        check(attempts == 2 && DecoderFixture.creates == attempts,"Per-frame native allocation loop");
+        check(SurfaceTexture.releases == 1 && GLES20.deletedTextures == 1,"Failed setup leaked texture resources");
+        check(get(Video.class,video,"decoderSurface") == null && get(Video.class,video,"frames") == null,
+            "Failed setup retained Surface resources");
+        status("AVC decoder session failed");
+    }
+    private void decodeError() throws Exception {
+        initialize(); long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(-1); DecoderFixture.rejectDestroy=true;
+        check(send(session,true) == -1,"Decoder error accepted");
+        check("Software AVC decode failed".equals(Log.firstError.getMessage()),"Cleanup masked original decode failure");
+        check(DecoderFixture.live.isEmpty() && DecoderFixture.surface.released && SurfaceTexture.releases == 1,
+            "Decode error leaked decoder or Surface resources");
+        check(send(session,false) == -1 && DecoderFixture.creates == 2,"Bad stream retried every frame");
+        status("AVC decoder session failed");
+    }
+    private void frameTimeout(final boolean started) throws Exception {
+        initialize(); Owner owner=new Owner(); register(owner,26); gl.runAll();
+        final long session=start();
+        final ByteBuffer header=ByteBuffer.wrap(CSD), packet=ByteBuffer.wrap(NAL);
+        final AtomicInteger outcome=new AtomicInteger(Integer.MIN_VALUE);
+        Thread producer=new Thread(new Runnable() { public void run() {
+            outcome.set(video.frame(header,packet,1,800,480,true,session));
+        }},"timed-packet");
+        producer.setDaemon(true); producer.start();
+        Runnable work=gl.take();
+        if (started) {
+            DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+            DecoderFixture.duringDecode=new Runnable() { public void run() {
+                try { producer.join(4000); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+                check(!producer.isAlive(),"Borrowed frame pinned the caller during a stalled decode");
+                check(outcome.get() == -1,"Stalled frame did not fail closed");
+            }};
+            work.run();
+        } else {
+            producer.join(4000);
+            check(!producer.isAlive(),"Queued frame pinned the caller");
+            work.run();
+        }
+        check(outcome.get() == -1 && !Bridge.active(session),"Timed out frame left its session active");
+        check(get(Video.class,video,"header") == null && get(Video.class,video,"packet") == null,
+            "Timed out frame retained borrowed input");
+        check(DecoderFixture.packets.size() == (started ? 1 : 0) && EGL14.swaps == 0,
+            "Expired frame decoded further input or became visible");
+        owner.expect();
+        gl.runAll();
+        check(DecoderFixture.live.isEmpty(),"Timed out frame leaked decoder");
+        DecoderFixture.results.clear();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(start(),true) == 0 && EGL14.swaps == 1,"Healthy later session could not render");
+    }
+
+    private void capture() throws Exception {
+        context.filesDir=Files.createTempDirectory("homeroute-capture-").toFile();
+        File file=new File(context.filesDir,"homeroute-map.cap");
+        try {
+            initialize();
+            long unarmed=start();
+            check(send(unarmed,true) == 0 && !file.exists(),"Unarmed decode wrote a capture");
+            video.stop(unarmed); gl.runAll();
+            SystemProperties.set("sys.ehr.capture","1");
+            long armed=start();
+            check(send(armed,true) == 0 && SystemProperties.get("sys.ehr.capture").isEmpty(),
+                "Capture failed to consume one-shot arm");
+            check(SystemProperties.get("sys.ehr.cap").equals("recording") && !file.exists(),
+                "Capture did not remain in memory while rendering");
+            gl.runDelayed();
+            SystemProperties.await("sys.ehr.cap","ready");
+            byte[] expected=Files.readAllBytes(file.toPath());
+            ByteBuffer records=ByteBuffer.wrap(expected);
+            byte[] magic=new byte[8]; records.get(magic);
+            check(Arrays.equals(magic,new byte[]{'H','R','C','A','P','0','0','3'}),"Wrong capture signature");
+            long firstTime=records.getLong();
+            check(firstTime >= 0 && records.getInt() == 1 && records.getInt() == 1,
+                "Invalid timestamp, NAL-length width or decoder configure flag");
+            check(records.getInt() == CSD.length && records.getInt() == NAL.length,"Invalid capture lengths");
+            byte[] config=new byte[CSD.length]; records.get(config);
+            check(Arrays.equals(config,CSD),"Captured decoder configuration changed");
+            byte[] au=new byte[NAL.length]; records.get(au);
+            check(Arrays.equals(au,NAL) && !records.hasRemaining(),"Capture changed the incoming video record");
+            check(SystemProperties.get("sys.ehr.cap").equals("ready bytes=47 records=1"),"Missing completed status");
+            check(send(armed,false) == 0,"Live decoder did not resume after capture");
+            video.stop(armed); gl.runAll();
+            SystemProperties.set("sys.ehr.capture","1");
+            long next=start();
+            check(send(next,true) == 0,"Existing capture blocked live decoding");
+            check(SystemProperties.get("sys.ehr.cap").equals("exists") &&
+                Arrays.equals(expected,Files.readAllBytes(file.toPath())),"Existing capture was modified");
+            video.stop(next); gl.runAll();
+            Files.delete(file.toPath());
+            SystemProperties.set("sys.ehr.capture","1");
+            Capture cap=Capture.arm(context);
+            ByteBuffer chunk=ByteBuffer.allocateDirect(2*1024*1024);
+            try {
+                for (int i=0;i<4;++i) { cap.stage(ByteBuffer.wrap(CSD),chunk,1,i==0); cap.finishIfBounded(); }
+                SystemProperties.await("sys.ehr.cap","ready");
+                check(file.length()==8+3L*(24+CSD.length+chunk.capacity()),"Capture exceeded byte budget or split a record");
+                check(SystemProperties.get("sys.ehr.cap").endsWith("records=3"),"Size-limited capture stayed open");
+            } finally { cap.run(); }
+            Files.delete(file.toPath());
+            context.failWrite=true;
+            SystemProperties.set("sys.ehr.capture","1");
+            Capture refused=Capture.arm(context);
+            refused.stage(ByteBuffer.wrap(CSD),ByteBuffer.wrap(NAL),1,true);
+            refused.run();
+            SystemProperties.await("sys.ehr.cap","error");
+            check(!file.exists(),"Failed capture left a private partial file behind");
+        } finally {
+            Files.deleteIfExists(file.toPath());
+            Files.deleteIfExists(context.filesDir.toPath());
+        }
+    }
+
+    private void calibration(final boolean liveFrameFirst) throws Exception {
+        initialize(); Owner owner=new Owner(); register(owner,27); gl.runAll();
+        long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(2);
+        check(send(session,true) == 0,"Calibration frame rejected");
+        owner.expect("27:true");
+        check(SystemProperties.values.get("sys.ehr.render").startsWith("calibration"),"Calibrated swap not observed");
+        if (liveFrameFirst) {
+            DecoderFixture.results.add(1);
+            check(send(session,false) == 0,"Live map did not resume");
+            gl.runDelayed();
+            owner.expect("27:true");
+            check(DecoderFixture.calibrationEnds == 0,"Stale calibration timer hid live map");
+        } else {
+            gl.runDelayed();
+            owner.expect("27:true","27:false");
+            check(DecoderFixture.calibrationEnds == 1,"Calibration timeout did not end synthetic frames");
+            DecoderFixture.results.add(1);
+            check(send(session,false) == 0,"Live map did not recover after timeout");
+            owner.expect("27:true","27:false","27:true");
+        }
+        check(SystemProperties.values.get("sys.ehr.render").startsWith("swap-ok"),"Live swap status not restored");
+    }
+
+    private void frames() throws Exception {
+        initialize(); Owner owner=new Owner(); register(owner,7); gl.runAll(); long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"First frame rejected");
+        ByteBuffer staging=DecoderFixture.buffer;
+        check(send(session,false) == 0,"Second frame rejected");
+        check(staging == DecoderFixture.buffer && staging.isDirect(),"Direct staging allocated per frame");
+        check(DecoderFixture.packets.size() == 3 && Arrays.equals(DecoderFixture.packets.get(0),CSD),
+            "Initial SPS/PPS framing changed or repeated");
+        byte[] expected={0,0,0,1,0x65,0x22};
+        check(Arrays.equals(DecoderFixture.packets.get(1),expected) && Arrays.equals(DecoderFixture.packets.get(2),expected),
+            "Length-prefixed frame was not converted to exact Annex B");
+        check(SurfaceTexture.updates == 2 && DecoderFixture.outstanding == 0 && EGL14.swaps == 2,
+            "Posted output not consumed synchronously exactly once");
+        owner.expect("7:true");
+        video.stop(session); gl.runAll();
+        check(DecoderFixture.live.isEmpty() && DecoderFixture.surface.released,"Session stop leaked decoder resources");
+        owner.expect("7:true","7:false");
+    }
+    private void race(final boolean replaceSession) throws Exception {
+        initialize(); final Owner old=new Owner(), next=new Owner();
+        final Surface first=register(old,8); gl.runAll(); final long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Initial frame rejected"); old.expect("8:true");
+        final long[] nextSession={session};
+        DecoderFixture.duringDecode=new Runnable() { public void run() {
+            try {
+                if (replaceSession) { Bridge.ended(); nextSession[0]=start(); }
+                register(next,9);
+            } catch (Exception error) { throw new AssertionError(error); }
+        }};
+        DecoderFixture.results.add(1);
+        check(send(session,false) == (replaceSession ? -1 : 0),"Wrong result after session/target replacement");
+        check(EGL14.swaps == 1,"In-flight old frame swapped after ownership changed");
+        old.expect("8:true","8:false"); next.expect();
+        gl.runAll();
+        check(first.released,"Replaced target was not released");
+        if (replaceSession) {
+            next.expect();
+            check(DecoderFixture.live.isEmpty(),"Old decoder survived delayed session stop");
+            DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+            check(send(nextSession[0],true) == 0,"New session did not recover independently");
+        }
+        next.expect("9:true"); old.expect("8:true","8:false");
+        check(EGL14.swaps == 2,"Replacement target did not receive current-session frame");
+    }
+    private void release() throws Exception {
+        initialize(); long session=start(); check(send(session,true) == 0,"Initial buffered frame rejected");
+        Surface surface=DecoderFixture.surface; DecoderFixture.rejectDestroy=true;
+        video.stop(session); gl.runAll();
+        check(surface.released && SurfaceTexture.releases == 1 && GLES20.deletedTextures == 1,
+            "Native release failure skipped Surface/texture cleanup");
+        check((Long)get(Video.class,video,"decoder") == 0 && DecoderFixture.live.isEmpty(),"Released handle retained");
+        video.stop(session); gl.runAll();
+        check(DecoderFixture.destroys == 2 && Log.errors == 1,"Failed release repeated or diagnostic lost");
+    }
+    private void glError(boolean latch) throws Exception {
+        initialize(); Owner owner=new Owner(); register(owner,10); gl.runAll(); long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Initial frame rejected");
+        owner.expect("10:true");
+        if (latch) GLES20.latchError=0x502; else GLES20.drawError=0x502;
+        DecoderFixture.results.add(1);
+        check(send(session,false) == -1,"GL failure reported successful output");
+        check(EGL14.swaps == 1,"GL-failed output was swapped");
+        owner.expect("10:true","10:false");
+        status((latch ? "GL texture latch" : "GL draw")+" 0x502 failed");
+        check("failed".equals(SystemProperties.values.get("sys.ehr.render")),"Missing retained render failure");
+        check(DecoderFixture.live.isEmpty() && DecoderFixture.surface.released,"GL error leaked decoder resources");
+        check(send(session,false) == -1 && DecoderFixture.creates == 2,"GL-failed session retried");
+    }
+    private void windowFailure(String operation, int error, boolean race) throws Exception {
+        initialize(); final Owner owner=new Owner(), next=new Owner();
+        final Surface first=register(owner,12); gl.runAll(); final long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Initial frame rejected"); owner.expect("12:true");
+        long handle=(Long)get(Video.class,video,"decoder");
+        String stage;
+        if ("create".equals(operation)) {
+            stage="Home surface"; EGL14.createError=error;
+            register(next,13); gl.runAll();
+        } else {
+            stage="bind".equals(operation) ? "Home context" : "Home frame swap";
+            if ("bind".equals(operation)) EGL14.bindError=error; else EGL14.swapError=error;
+            if (race) EGL14.duringSwap=new Runnable() { public void run() {
+                try { register(next,13); }
+                catch (Exception failure) { throw new AssertionError(failure); }
+            }};
+            DecoderFixture.results.add(1);
+            check(send(session,false) == (error == EGL14.EGL_CONTEXT_LOST ? -1 : 0),
+                "Wrong packet result for window failure");
+        }
+        owner.expect("12:true","12:false"); next.expect();
+        status(stage+" 0x"+Integer.toHexString(error)+" failed");
+        if (error == EGL14.EGL_CONTEXT_LOST) {
+            check(DecoderFixture.live.isEmpty(),"Fatal context loss retained decoder");
+            check(send(session,false) == -1,"Fatal context loss retried decoding");
+            check(EGL14.swaps == 1,"Fatal output became visible");
+            return;
+        }
+        check((Long)get(Video.class,video,"decoder") == handle && DecoderFixture.live.contains(handle),
+            "Temporary window loss discarded decoder references");
+        check(SystemProperties.values.get("sys.ehr.render").startsWith("waiting-target"),
+            "Lost window did not wait for replacement");
+        check(EGL14.swaps == 1,"Lost window was presented");
+        // Keep consuming the same stream with no Home window, then reopen while the phone is idle.
+        if (!race) {
+            DecoderFixture.results.add(1);
+            check(send(session,false) == 0,"Hidden Home stopped consuming video");
+            check(EGL14.swaps == 1 && DecoderFixture.outstanding == 0,"Hidden frame was not consumed off-screen");
+            check(!SystemProperties.values.get("sys.ehr.java").isEmpty(),"Hidden progress erased the failure");
+            register(next,14);
+        }
+        gl.runAll();
+        next.expect(race ? "13:true" : "14:true");
+        check(first.released && EGL14.swaps == 2,"Replacement Home did not receive the cached frame");
+        check((Long)get(Video.class,video,"decoder") == handle && DecoderFixture.creates == 2,
+            "Recovery allocated another decoder or needed another keyframe");
+        check("".equals(SystemProperties.values.get("sys.ehr.java")),"Successful presentation retained current failure");
+        DecoderFixture.results.add(1);
+        check(send(session,false) == 0 && EGL14.swaps == 3,"Live video did not resume after replacement");
+    }
+
+    private void targetBindFailure() throws Exception {
+        initialize(); Owner old=new Owner(), next=new Owner();
+        Surface first=register(old,15); gl.runAll(); long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Initial frame rejected");
+        EGL14.pbufferError=EGL14.EGL_CONTEXT_LOST;
+        Surface replacement=register(next,16); gl.runAll();
+        check(first.released,"Failed context binding leaked the previous Home target");
+        check(DecoderFixture.live.isEmpty(),"Context failure retained the decoder");
+        old.expect("15:true","15:false"); next.expect();
+        status("EGL pbuffer context 0x300e failed");
+        Parcel detach=Parcel.obtain();
+        try {
+            detach.writeInterfaceToken(HomeSurface.TOKEN); detach.writeStrongBinder(next);
+            IBinder service=(IBinder)get(Bridge.class,null,"service");
+            check(service.transact(2,detach,null,0),"Replacement detach rejected");
+        } finally { detach.recycle(); }
+        gl.runAll();
+        check(replacement.released,"Failed context binding orphaned the incoming Home target");
+        check(get(Video.class,video,"target") == null,"Detached target retained");
+    }
+
+    private void detach(Owner owner) throws Exception {
+        Parcel data=Parcel.obtain();
+        try {
+            data.writeInterfaceToken(HomeSurface.TOKEN); data.writeStrongBinder(owner);
+            check(((IBinder)get(Bridge.class,null,"service")).transact(2,data,null,0),"Detach rejected");
+        } finally { data.recycle(); }
+        gl.runAll();
+    }
+
+    private void contextBeforePacket() throws Exception {
+        initialize(); long session=start(); Owner owner=new Owner();
+        EGL14.pbufferError=EGL14.EGL_CONTEXT_LOST;
+        Surface target=register(owner,19); gl.runAll();
+        check(send(session,true) == -1 && EGL14.initializations == 1 && DecoderFixture.creates == 1,
+            "Context loss before first packet retried the same active session");
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        long next=start();
+        check(send(next,true) == 0 && EGL14.initializations == 1 && EGL14.displayReferences == 2 && EGL14.swaps == 1,
+            "Later session did not recover a context lost before first packet");
+        owner.expect("19:true");
+        video.stop(next); gl.runAll(); detach(owner);
+        check(target.released,"Recovered pre-packet target leaked");
+    }
+
+    private void contextLoss(String operation, String recovery) throws Exception {
+        initialize(); Owner owner=new Owner(), next=new Owner();
+        Surface target=register(owner,20); gl.runAll(); long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Initial context did not present");
+        Object oldContext=get(Video.class,video,"context");
+        Surface oldDecoderSurface=DecoderFixture.surface;
+        if ("create".equals(operation)) {
+            EGL14.createError=EGL14.EGL_CONTEXT_LOST;
+            Surface oldTarget=target;
+            target=register(next,21); gl.runAll();
+            check(oldTarget.released,"Context loss during replacement leaked old target");
+            owner=next;
+        } else {
+            if ("pbuffer".equals(operation)) EGL14.pbufferError=EGL14.EGL_CONTEXT_LOST;
+            else if ("bind".equals(operation)) EGL14.bindError=EGL14.EGL_CONTEXT_LOST;
+            else EGL14.swapError=EGL14.EGL_CONTEXT_LOST;
+            DecoderFixture.results.add(1);
+            check(send(session,false) == -1,"Context loss accepted output");
+        }
+        check(EGL14.lost.contains(oldContext),"Fixture did not permanently invalidate the original context");
+        check(EGL14.contexts.isEmpty() && EGL14.surfaces.isEmpty(),"Lost private EGL resources survived");
+        check(GLES20.programs.isEmpty() && GLES20.textures.isEmpty()
+                && GLES20.reclaimedPrograms == 1 && GLES20.reclaimedTextures == 1,
+            "Lost-context GL objects were not reclaimed with their owning context");
+        check(EGL14.terminations == 0 && EGL14.primaryAlive,"Private recovery terminated the shared primary display");
+        check(oldDecoderSurface.released && DecoderFixture.live.isEmpty() && !target.released,
+            "Context loss leaked decoder resources or released the still-owned Home target");
+        int allocations=DecoderFixture.creates, initializations=EGL14.initializations;
+        for (int i=0;i<3;i++) check(send(session,true) == -1,"Failed session was restarted");
+        check(DecoderFixture.creates == allocations && EGL14.initializations == initializations && EGL14.swaps == 1,
+            "Failed session reconstructed or presented again");
+
+        if ("replace".equals(recovery)) {
+            Surface previous=target;
+            owner=new Owner(); target=register(owner,22); gl.runAll();
+            check(previous.released && !target.released,"Recovery target replacement has wrong ownership");
+        } else if ("detach".equals(recovery)) {
+            detach(owner);
+            check(target.released && get(Video.class,video,"target") == null,"Detached recovery target retained");
+        }
+
+        session=start();
+        if ("failed".equals(recovery)) {
+            GLES20.failLink=true;
+            check(send(session,true) == -1,"Failed reconstruction accepted a packet");
+            check(EGL14.contexts.isEmpty() && EGL14.surfaces.isEmpty() && GLES20.programs.isEmpty(),
+                "Partial reconstruction leaked private graphics");
+            check(GLES20.deletedPrograms == 1,"Valid partial reconstruction program was not explicitly deleted");
+            int attempts=EGL14.destroyedContexts;
+            check(send(session,true) == -1 && EGL14.destroyedContexts == attempts,
+                "Failed reconstruction repeated every packet");
+            check(!target.released,"Failed reconstruction abandoned the Home owner");
+            GLES20.failLink=false;
+            session=start();
+        }
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Later session did not reconstruct private graphics");
+        check(get(Video.class,video,"context") != oldContext && EGL14.contexts.size() == 1
+                && DecoderFixture.live.size() == 1,"Recovery reused a permanently lost context");
+        if ("detach".equals(recovery)) {
+            check(EGL14.swaps == 1,"Detached Home received recovered output");
+            owner=new Owner(); target=register(owner,23); gl.runAll();
+            owner.expect("23:true");
+        } else {
+            check(!target.released,"Presentation released its current Home target");
+            check((Boolean)get(Bridge.class,null,"showing"),"Recovered output did not reveal overlay");
+        }
+        check(EGL14.swaps == 2 && EGL14.terminations == 0 && EGL14.primaryAlive,
+            "Recovery did not present exactly once or disturbed primary display");
+        for (int cycle=0;cycle<3;cycle++) {
+            Object previousContext=get(Video.class,video,"context");
+            EGL14.swapError=EGL14.EGL_CONTEXT_LOST;
+            DecoderFixture.results.add(1);
+            check(send(session,false) == -1,"Repeated context loss accepted a frame");
+            session=start();
+            DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+            check(send(session,true) == 0 && get(Video.class,video,"context") != previousContext,
+                "Repeated recovery did not reconstruct its private context");
+            check(EGL14.swaps == 3+cycle && EGL14.initializations == 1 && EGL14.displayReferences == 2
+                    && EGL14.terminations == 0 && EGL14.primaryAlive,
+                "Repeated recovery accumulated display references or disturbed primary rendering");
+        }
+        video.stop(session); gl.runAll();
+        check(GLES20.textures.isEmpty() && DecoderFixture.live.isEmpty(),
+            "Recovered decoder did not release its private texture");
+        detach(owner);
+        check(target.released,"Recovered target was not released on detach");
+    }
+
+    private void fatalGraphics(String operation) throws Exception {
+        initialize(); Owner owner=new Owner(); Surface target=register(owner,24);
+        gl.runAll(); long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Initial graphics did not present");
+        Object oldContext=get(Video.class,video,"context");
+        Surface decoderTarget=DecoderFixture.surface;
+        boolean lost=operation.startsWith("lost-");
+        if ("window".equals(operation)) {
+            EGL14.createError=0x3003; // EGL_BAD_ALLOC must not strand the renderer without a window.
+            Surface oldTarget=target;
+            owner=new Owner(); target=register(owner,25); gl.runAll();
+            check(oldTarget.released,"Fatal window allocation leaked replaced target");
+        } else {
+            if ("texture".equals(operation)) SurfaceTexture.rejectUpdate=true;
+            else if (operation.endsWith("latch")) GLES20.latchError=lost ? 0x0507 : 0x0502;
+            else GLES20.drawError=lost ? 0x0507 : 0x0502;
+            DecoderFixture.results.add(1);
+            check(send(session,false) == -1,"Fatal graphics error accepted output");
+        }
+        check(DecoderFixture.live.isEmpty() && decoderTarget.released && !target.released,
+            "Fatal graphics cleanup leaked decoder or released owned Home target");
+        check(EGL14.contexts.isEmpty() && EGL14.surfaces.isEmpty()
+                && GLES20.programs.isEmpty() && GLES20.textures.isEmpty(),
+            "Fatal graphics left unusable private resources");
+        check(!((Boolean)get(Bridge.class,null,"showing")) && EGL14.swaps == 1,
+            "Fatal graphics retained visible overlay");
+        if (lost) {
+            check(EGL14.lost.contains(oldContext) && GLES20.deletedTextures == 0
+                    && GLES20.deletedPrograms == 0 && GLES20.reclaimedTextures == 1
+                    && GLES20.reclaimedPrograms == 1,"GL context loss issued GL deletes or leaked context-owned objects");
+        } else {
+            check(GLES20.deletedTextures == 1 && GLES20.deletedPrograms == 1,
+                "Live private GL objects were not deleted after fatal graphics error");
+        }
+        int destroyed=EGL14.destroyedContexts;
+        SurfaceTexture.rejectUpdate=false; GLES20.latchError=0; GLES20.drawError=0;
+        check(send(session,true) == -1 && EGL14.destroyedContexts == destroyed && DecoderFixture.creates == 2,
+            "Fatal graphics retried the same session");
+        session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0 && EGL14.swaps == 2
+                && get(Video.class,video,"context") != oldContext,
+            "Later session did not reconstruct and present after fatal graphics");
+        check((Boolean)get(Bridge.class,null,"showing") && !target.released
+                && "".equals(SystemProperties.values.get("sys.ehr.java")),
+            "Recovered output did not restore visibility and clear the current error");
+        check(EGL14.initializations == 1 && EGL14.displayReferences == 2
+                && EGL14.terminations == 0 && EGL14.primaryAlive,
+            "Fatal graphics recovery changed shared-display ownership");
+        video.stop(session); gl.runAll(); detach(owner);
+        check(target.released && DecoderFixture.live.isEmpty() && GLES20.textures.isEmpty(),
+            "Recovered graphics leaked decoder or target on stop");
+    }
+
+    private void partialGraphics(String operation) throws Exception {
+        if ("initialize".equals(operation)) EGL14.rejectInitialize=true;
+        else if ("context".equals(operation)) EGL14.contextError=0x3003;
+        else if ("pbuffer".equals(operation)) EGL14.pbufferCreateError=0x3003;
+        else GLES20.failLink=true;
+        gl.take().run();
+        check(!(Boolean)get(Video.class,video,"initialized") && DecoderFixture.readyCalls == 0,
+            "Partial EGL initialization reported readiness");
+        check(EGL14.contexts.isEmpty() && EGL14.surfaces.isEmpty() && GLES20.programs.isEmpty(),
+            "Partial EGL initialization leaked owned objects");
+        check(EGL14.terminations == 0 && EGL14.primaryAlive,"Partial initialization terminated the shared display");
+        if ("initialize".equals(operation)) {
+            check(get(Video.class,video,"display") == null && EGL14.displayReferences == 1,
+                "Failed initialization retained an uninitialized display");
+        } else {
+            check(get(Video.class,video,"display") != null && EGL14.displayReferences == 2,
+                "Partial setup lost its single process-lifetime display initialization");
+        }
+        if ("program".equals(operation)) check(GLES20.deletedPrograms == 1,"Partial program not deleted");
+        status("GL initialization failed");
+    }
+
+    private void dimensions() throws Exception {
+        initialize();
+        check(send(start(),true,832,720) == 0 && DecoderFixture.width == 832 && DecoderFixture.height == 720,
+            "Advertised decoder dimensions were not passed to JNI");
+        check(send(start(),true,320,240) == 0 && DecoderFixture.width == 320 && DecoderFixture.height == 240,
+            "Per-stream decoder dimensions were not passed to JNI");
+        int allocations=DecoderFixture.creates;
+        int[][] invalid={{0,720},{832,0},{-1,480},{800,-1},{833,720},{832,721},{1920,1080},
+            {831,720},{832,719},{1,480},{800,1}};
+        for (int[] size:invalid) {
+            long session=start();
+            check(send(session,true,size[0],size[1]) == -1,"Invalid decoder dimensions accepted");
+            check(send(session,true,800,480) == -1,"Rejected stream retried with different dimensions");
+        }
+        check(DecoderFixture.creates == allocations && DecoderFixture.live.isEmpty(),
+            "Unbounded packet allocated native decoder or left prior decoder alive");
+    }
+
+    private void diagnostics() throws Exception {
+        initialize();
+        check("waiting-frame".equals(SystemProperties.values.get("sys.ehr.render")),"Missing no-frame stage");
+        SystemProperties.values.put("sys.ehr.java","retained failure");
+        long session=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Targetless decoded frame rejected");
+        List<String> stages=SystemProperties.writes.get("sys.ehr.render");
+        check(stages.contains("frame-posted") && stages.contains("texture-latched;ts=nonzero"),
+            "Posted and texture-latched stages were indistinguishable");
+        check("waiting-target;ts=nonzero".equals(SystemProperties.values.get("sys.ehr.render")),
+            "Missing-target stage was not retained");
+        Owner owner=new Owner(); register(owner,11); gl.runAll();
+        check("swap-ok;ts=nonzero".equals(SystemProperties.values.get("sys.ehr.render")),"Swap stage missing");
+        DecoderFixture.results.add(1);
+        check(send(session,false) == 0,"Unchanged timestamp suppressed a real frame");
+        check("swap-ok;ts=nonzero,same".equals(SystemProperties.values.get("sys.ehr.render")),
+            "Unchanged timestamp observation missing");
+        int writes=stages.size();
+        for (int i=0;i<4;i++) {
+            DecoderFixture.results.add(1);
+            check(send(session,false) == 0,"Repeated-timestamp frame suppressed");
+        }
+        check(stages.size() == writes,"Steady frames spammed retained properties");
+        SurfaceTexture.timestamp=2; DecoderFixture.results.add(1);
+        check(send(session,false) == 0,"Changed-timestamp frame rejected");
+        check("swap-ok;ts=nonzero,same,changed".equals(SystemProperties.values.get("sys.ehr.render")),
+            "Changed timestamp observation missing");
+        check(EGL14.swaps == 7,"Timestamp observations changed rendering");
+        check("".equals(SystemProperties.values.get("sys.ehr.java")),
+            "Successful output did not clear the current failure");
+        check(SystemProperties.writes.get("sys.ehr.java").size() == 1,"Steady frames rewrote the error marker");
+        video.stop(session); gl.runAll();
+        check("waiting-frame".equals(SystemProperties.values.get("sys.ehr.render")),"Stopped renderer status stale");
+    }
+
+    public static void main(String[] args) throws Exception {
+        DecoderStartupTest test=new DecoderStartupTest();
+        switch (args[0]) {
+            case "missing": test.unavailable(false); break;
+            case "linkage": test.unavailable(true); break;
+            case "ready": test.ready(); break;
+            case "probe-release": test.probeRelease(); break;
+            case "graphics": test.graphics(); break;
+            case "allocation": test.allocation(); break;
+            case "decode-error": test.decodeError(); break;
+            case "frames": test.frames(); break;
+            case "capture": test.capture(); break;
+            case "calibration": test.calibration(false); break;
+            case "calibration-live": test.calibration(true); break;
+            case "timeout-queued": test.frameTimeout(false); break;
+            case "timeout-started": test.frameTimeout(true); break;
+            case "session-race": test.race(true); break;
+            case "target-race": test.race(false); break;
+            case "release": test.release(); break;
+            case "gl-latch": test.glError(true); break;
+            case "gl-draw": test.glError(false); break;
+            case "diagnostics": test.diagnostics(); break;
+            case "target-bind": test.targetBindFailure(); break;
+            case "context": test.contextLoss(args[1],args[2]); break;
+            case "context-before-packet": test.contextBeforePacket(); break;
+            case "dimensions": test.dimensions(); break;
+            case "fatal-graphics": test.fatalGraphics(args[1]); break;
+            case "partial-initialize": test.partialGraphics("initialize"); break;
+            case "partial-context": test.partialGraphics("context"); break;
+            case "partial-pbuffer": test.partialGraphics("pbuffer"); break;
+            case "partial-program": test.partialGraphics("program"); break;
+            case "window":
+                test.windowFailure(args[1],Integer.decode(args[2]),args.length > 3); break;
+            default: throw new AssertionError(args[0]);
+        }
+        System.out.println("Decoder Java "+args[0]+": passed (host boundary doubles)");
+    }
+}

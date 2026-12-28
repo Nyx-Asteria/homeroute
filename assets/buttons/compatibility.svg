@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="252" height="56" viewBox="0 0 252 56" role="img" aria-labelledby="title">
+  <title id="title">Compatibility: Supported firmware</title>
+  <rect y="3" width="252" height="50" rx="6" fill="#122C3B"/>
+  <g fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M20 25 22 19Q23 17 25 17H35Q37 17 38 19L40 25Q42 27 42 29V34Q42 36 40 36H20Q18 36 18 34V29Q18 27 20 25H40 M21 29H23 M37 29H39 M26 30 29 33 34 28"/>
+    <path d="M20 36V39H23V36 M37 36V39H40V36" fill="#fff"/>
+  </g>
+  <g fill="#fff" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="56" y="25" font-size="17" font-weight="600">Compatibility</text>
+    <text x="56" y="43" font-size="12" fill="#80E8BA">Supported firmware</text>
+  </g>
+</svg>

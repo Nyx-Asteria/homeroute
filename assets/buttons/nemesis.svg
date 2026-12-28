@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="252" height="56" viewBox="0 0 252 56" role="img" aria-labelledby="title">
+  <title id="title">NEMESIS: Gen5W package manager</title>
+  <rect y="3" width="252" height="50" rx="6" fill="#0D4238"/>
+  <path d="M30 15 42 21V35L30 41 18 35V21Z M18 21 30 27 42 21 M30 27V41 M24 18 36 24V29" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <g fill="#fff" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="56" y="25" font-size="17" font-weight="600">NEMESIS</text>
+    <text x="56" y="43" font-size="12" fill="#80E8BA">Gen5W package manager</text>
+  </g>
+</svg>

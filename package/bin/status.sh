@@ -1,0 +1,13 @@
+#!/system/bin/sh
+state=$(getprop sys.ehr.status)
+error=$(getprop sys.ehr.java)
+details="codec=$(getprop sys.ehr.codec); render=$(getprop sys.ehr.render); home=$(getprop sys.ehr.home); error=$error"
+if [ -n "$error" ]; then
+    print -r -- "warn HomeRoute|Rendering failure: $error; $details"
+    exit 0
+fi
+case "$state" in
+    receiving) print -r -- "ok HomeRoute|Receiving secondary video; visual confirmation still required; $details" ;;
+    loaded) print -r -- "ok HomeRoute|Loaded; waiting for a secondary phone map; $details" ;;
+    *) print -r -- "warn HomeRoute|Receiver not loaded or renderer unavailable; $details" ;;
+esac

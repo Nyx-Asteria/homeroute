@@ -1,0 +1,17 @@
+HomeRoute independent software AVC decoder
+
+This product uses FFmpeg 6.1.7, licensed under the LGPL version 2.1 or later.
+FFmpeg project: https://ffmpeg.org/
+Exact source: https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz
+SHA-256: bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08
+No changes to FFmpeg's source. Only the H.264 decoder is enabled; GPL,
+nonfree, and external codecs are disabled. See COPYING.LGPLv2.1.
+
+The accompanying HomeRoute FFmpeg source-and-relink ZIP contains the exact
+source, configure options, HomeRoute wrapper object files and link recipe.
+Users may modify the linked FFmpeg and reverse engineer this binary for
+purposes of debugging those modifications, as provided by that license.
+No OEM decoder, system codec-list changes, or primary hardware decoder use.
+
+Built for ARMv7/API 19 with Android NDK r21e. See LLVM-NOTICE for compiler
+support code. Video-patent rights, if applicable, require separate assessment.

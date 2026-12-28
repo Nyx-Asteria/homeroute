@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">HomeRoute</title>
+  <desc id="desc">An ivory home enclosing a mint route that turns toward an upward navigation arrow, on deep navy.</desc>
+  <rect width="256" height="256" rx="48" fill="#122C3B"/>
+  <g fill="none" stroke="#FFF6E6" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M52 118 128 54 204 118"/>
+    <path d="M72 112v88h112v-88"/>
+  </g>
+  <path d="M100 172h28q22 0 22-22v-14" fill="none" stroke="#6FE5BD" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m150 114 19 26h-38z" fill="#6FE5BD" stroke="#6FE5BD" stroke-width="4" stroke-linejoin="round"/>
+</svg>

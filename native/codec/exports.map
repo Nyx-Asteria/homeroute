@@ -1,0 +1,4 @@
+{
+    global: Java_ev_homeroutes_Video_decoder*;
+    local: *;
+};

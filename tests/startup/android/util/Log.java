@@ -1,0 +1,12 @@
+package android.util;
+/** Startup-only sink; lifecycle tests retain their fail-on-error Log fixture. */
+public final class Log {
+    public static Throwable firstError;
+    public static int errors;
+    public static int i(String tag, String message) { return 0; }
+    public static int e(String tag, String message, Throwable error) {
+        if (firstError == null) firstError = error;
+        errors++;
+        return 0;
+    }
+}

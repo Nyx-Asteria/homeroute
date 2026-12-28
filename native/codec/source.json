@@ -1,0 +1,7 @@
+{
+  "project": "FFmpeg",
+  "version": "6.1.7",
+  "url": "https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz",
+  "archive_sha256": "bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08",
+  "license": "LGPL-2.1-or-later"
+}
