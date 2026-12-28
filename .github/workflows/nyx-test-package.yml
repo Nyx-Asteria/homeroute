@@ -1,0 +1,191 @@
+name: Nyx HomeRoute ccNC test package
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [build-homeroute-test]
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nyx-homeroute-test
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.repository == 'Nyx-Asteria/homeroute' && (github.event_name != 'schedule' || vars.AUTO_BUILD == 'true')
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - name: Resolve trusted integration branch
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote https://github.com/Nyx-Asteria/homeroute.git refs/heads/feature/ccnc-widget | cut -f1)
+          [[ "$sha" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || { echo "Source branch unavailable"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=homeroute-ccnc-$sha" --jq '[.artifacts[] | select(.expired == false)] | length')
+            if [[ "$prior" != 0 ]]; then echo "build=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: Nyx-Asteria/homeroute
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: xwtk/hmg_nemesis
+          ref: 83ffc52b849ba3fe2e8b585cac2c2796044f6293
+          path: hmg_nemesis
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: xwtk/projection.carplay-aa
+          ref: af206c3c08ccc7fbf3aa7fa3b58a3c396d1026d2
+          path: projection.carplay-aa
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Retrieve and validate authorized receiver inputs
+        env:
+          INPUT_URL: ${{ secrets.HOMEROUTE_INPUTS_URL }}
+          INPUT_REPOSITORY: ${{ vars.HOMEROUTE_INPUT_REPOSITORY }}
+          INPUT_TAG: ${{ vars.HOMEROUTE_INPUT_TAG }}
+          GH_TOKEN: ${{ secrets.HOMEROUTE_INPUT_TOKEN }}
+          INPUT_SHA: ${{ vars.HOMEROUTE_INPUTS_SHA256 }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'homeroute-inputs.zip'
+          if (-not $env:INPUT_SHA) { throw 'Set HOMEROUTE_INPUTS_SHA256 repository variable.' }
+          if ($env:INPUT_URL) {
+            try { Invoke-WebRequest -Uri $env:INPUT_URL -OutFile $archive } catch { throw 'Private input URL download failed.' }
+          } elseif ($env:INPUT_REPOSITORY -and $env:INPUT_TAG -and $env:GH_TOKEN) {
+            gh release download $env:INPUT_TAG --repo $env:INPUT_REPOSITORY --pattern 'homeroute-inputs.zip' --output $archive
+            if ($LASTEXITCODE -ne 0) { throw 'Private input release download failed.' }
+          } else { throw 'Configure the private input ZIP URL or repository/tag/read token.' }
+          python tools/test-build/prepare-inputs.py $archive (Join-Path $env:RUNNER_TEMP 'homeroute-inputs') $env:INPUT_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Input verification failed; do not override the receiver guard.' }
+          Remove-Item $archive -Force
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned Android SDK and NDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $original = $env:ANDROID_HOME
+          $sdk = Join-Path $env:RUNNER_TEMP 'homeroute-sdk'
+          New-Item -ItemType Directory -Path $sdk -Force | Out-Null
+          Copy-Item "$original/licenses" "$sdk/licenses" -Recurse
+          & "$original/cmdline-tools/latest/bin/sdkmanager.bat" "--sdk_root=$sdk" "platforms;android-19" "platforms;android-30" "build-tools;35.0.0" "ndk;21.4.7075529"
+          if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed.' }
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+      - name: Prepare pinned Porter, baksmali and FFmpeg tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bak = Join-Path $env:RUNNER_TEMP 'bak'
+          New-Item -ItemType Directory -Path "$bak/jars" -Force | Out-Null
+          & mvn -B -q -f tools/test-build/baksmali-pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy-dependencies "-DoutputDirectory=$bak/jars"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve pinned Java tools.' }
+          python tools/test-build/prepare-baksmali.py $bak source
+          if ($LASTEXITCODE -ne 0) { throw 'Porter toolchain preparation failed.' }
+          & java -jar "$bak/baksmali.jar" --version
+          if ($LASTEXITCODE -ne 0) { throw 'baksmali CLI validation failed.' }
+          New-Item -ItemType Directory -Path "$env:TEMP/jdkdl" -Force | Out-Null
+          Copy-Item "$env:ANDROID_HOME/build-tools/35.0.0/lib/d8.jar" "$env:TEMP/jdkdl/r8.jar"
+          $ffmpeg = Join-Path $env:RUNNER_TEMP 'ffmpeg-6.1.7.tar.xz'
+          Invoke-WebRequest -Uri 'https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz' -OutFile $ffmpeg
+          if ((Get-FileHash $ffmpeg -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08') { throw 'FFmpeg source hash mismatch.' }
+          if (-not (Get-Command make.exe -ErrorAction SilentlyContinue)) {
+            choco install make -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'GNU Make installation failed.' }
+          }
+          $make = (Get-Command make.exe -ErrorAction Stop).Source
+          "HOMEROUTE_MAKE=$make" >> $env:GITHUB_ENV
+          python -m pip install unicorn==2.1.4
+          if ($LASTEXITCODE -ne 0) { throw 'Unicorn test dependency failed.' }
+      - name: Run host widget and lifecycle regression tests
+        working-directory: source
+        shell: pwsh
+        run: |
+          python -m unittest tests.test_ccnc_variant tests.test_lifecycle tests.test_java_startup tests.test_branding
+          if ($LASTEXITCODE -ne 0) { throw 'Host tests failed.' }
+      - name: Build and sign companion, then build matching NEMESIS package
+        working-directory: source
+        env:
+          KEY_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          HOMEROUTE_WIDGET_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          HOMEROUTE_WIDGET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:KEY_B64 -or -not $env:HOMEROUTE_WIDGET_STORE_PASS -or -not $env:KEY_ALIAS) { throw 'Configure Android signing secrets.' }
+          if (-not $env:HOMEROUTE_WIDGET_KEY_PASS) { $env:HOMEROUTE_WIDGET_KEY_PASS = $env:HOMEROUTE_WIDGET_STORE_PASS }
+          $key = Join-Path $env:RUNNER_TEMP 'homeroute-test.p12'
+          try {
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:KEY_B64))
+            Remove-Item Env:KEY_B64
+            python tools/build_widget.py --sdk $env:ANDROID_HOME --keystore $key --alias $env:KEY_ALIAS
+            if ($LASTEXITCODE -ne 0) { throw 'Companion APK build failed.' }
+            Remove-Item $key -Force
+            Remove-Item Env:HOMEROUTE_WIDGET_STORE_PASS,Env:HOMEROUTE_WIDGET_KEY_PASS
+            $inputs = Join-Path $env:RUNNER_TEMP 'homeroute-inputs'
+            New-Item -ItemType Directory -Path '.local/car' -Force | Out-Null
+            Copy-Item "$inputs/receiver/*" '.local/car/' -Force
+            $ndk = Join-Path $env:ANDROID_HOME 'ndk/21.4.7075529/toolchains/llvm/prebuilt/windows-x86_64'
+            $version = "1.0.2.$(1000 + [int]$env:GITHUB_RUN_NUMBER)"
+            python tools/build.py --stock "$inputs/stock" --receiver '.local/car' --sdk $env:ANDROID_HOME --ndk $ndk --bak "$env:RUNNER_TEMP/bak" --ffmpeg-archive "$env:RUNNER_TEMP/ffmpeg-6.1.7.tar.xz" --ccnc-apk dist/homeroute-ccnc-widget.apk --ccnc-version $version
+            if ($LASTEXITCODE -ne 0) { throw 'Native build or Porter compatibility check failed.' }
+            # Point upstream gate tests at the actual generated variant rather than the stock descriptor.
+            Copy-Item package/NEMESIS.data "$env:RUNNER_TEMP/stock-NEMESIS.data"
+            try {
+              Copy-Item .local/build/package/NEMESIS.data package/NEMESIS.data -Force
+              python -m unittest tests.test_gates tests.test_patch.PatchTests tests.test_finalize_hook
+              if ($LASTEXITCODE -ne 0) { throw 'Native gate/finalization checks failed.' }
+            } finally { Copy-Item "$env:RUNNER_TEMP/stock-NEMESIS.data" package/NEMESIS.data -Force }
+            Remove-Item dist/homeroute-ccnc-widget.apk
+            git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
+            Get-ChildItem dist -File | Where-Object { $_.Name -match '\.(zip|apk)$' } | ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            } | Set-Content -Encoding ascii dist/SHA256SUMS
+          } finally { if (Test-Path $key) { Remove-Item $key -Force } }
+      - name: Upload only signed test output and required decoder source/relink materials
+        uses: actions/upload-artifact@v4
+        with:
+          name: homeroute-ccnc-${{ needs.resolve.outputs.sha }}
+          path: |
+            source/dist/homeroute-1.0.2.*.zip
+            source/dist/homeroute-1.0.2.*-widget.apk
+            source/dist/SHA256SUMS
+            source/dist/source-commit.txt
+          if-no-files-found: error
+          retention-days: 14
