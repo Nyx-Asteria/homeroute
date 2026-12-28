@@ -34,7 +34,7 @@ final class Video {
     private final FloatBuffer vertices = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] transform = new float[16];
     private int program, texture, width, height, targetWidth, targetHeight, p, uv, matrix, image;
-    private boolean frameReady, calibratedFrame, initialized, contextLost, recoveryPending;
+    private boolean frameReady, calibratedFrame, initialized, contextLost, recoveryPending, retryWindow;
     private final Object gate = new Object();
     private ByteBuffer packet, header;
     private int nalBytes, packetWidth, packetHeight, result;
@@ -185,13 +185,15 @@ final class Video {
         if (error == EGL14.EGL_CONTEXT_LOST) contextLost=true;
         failureStage=where+" 0x"+Integer.toHexString(error);
         IllegalStateException failure=new IllegalStateException(failureStage);
-        if (error != EGL14.EGL_BAD_SURFACE && error != EGL14.EGL_BAD_NATIVE_WINDOW) throw failure;
+        retryWindow=window == null && error == EGL14.EGL_BAD_ALLOC;
+        if (!retryWindow && error != EGL14.EGL_BAD_SURFACE && error != EGL14.EGL_BAD_NATIVE_WINDOW) throw failure;
         // A vanished Home window must not discard the phone decoder's reference frames.
         Bridge.visible(target,decoderSession,false);
         current(pbuffer);
         if (window != null) { EGL14.eglDestroySurface(display,window); window=null; }
         Bridge.startupFailure(failureStage,failure);
         renderStatus("waiting-target");
+        if (retryWindow) Bridge.requestReplacement(target);
     }
 
     void target(final Surface surface, final int w, final int h) {
@@ -215,6 +217,7 @@ final class Video {
     }
 
     private void createWindow() {
+        retryWindow=false;
         if (target == null) return;
         window=EGL14.eglCreateWindowSurface(display,config,target,new int[]{EGL14.EGL_NONE},0);
         if (window == EGL14.EGL_NO_SURFACE) {
@@ -291,6 +294,10 @@ final class Video {
                     failureStage="GL reconstruction";
                     initialize();
                     initialized=true;
+                }
+                // A replacement can also fail. Try again on a new stream, never per packet.
+                if (recoveryPending || (retryWindow && decoderSession != packetSession)) {
+                    recoveryPending=true;
                     createWindow();
                     recoveryPending=false;
                     failureStage="AVC decoder session";

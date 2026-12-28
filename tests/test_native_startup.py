@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tests.test_gates import Machine, ROOT, OBJECT, RETURN, STACK
+from tests.test_gates import Machine, ROOT, OBJECT, RETURN, STACK, FAMILY_B, family_b_display, UC_ARM_REG_PC
 from native_patch import Elf
 
 
@@ -165,6 +165,7 @@ class DisplayStartup(Startup):
             'CFArrayGetValueAtIndex': lambda: self.objects[self.machine.get(0)][self.machine.get(1)],
             'CFArrayAppendValue': self.append,
             'CFRelease': lambda: 0,
+            'CFEqual': lambda: int(self.text(self.machine.get(0) + 8) == self.key()),
         }
 
     def settings_open(self):
@@ -489,6 +490,32 @@ class ListenerLifecycle(Startup):
         self.call('Java_ev_homeroutes_Bridge_shutdown', OBJECT, OBJECT + 0x100)
 
 
+def family_b_libraries():
+    stock = FAMILY_B.parents[1] / 'porter-inputs/sept-us-k5/stock/lib'
+    return {
+        'libCarPlayCore.so': (1, 0x10000000, Elf(family_b_display(core=True)[1])),
+        'libCarPlayCoreUtils.so': (2, 0x20000000, Elf((stock / 'libCarPlayCoreUtils.so').read_bytes())),
+    }
+
+
+def map_family_b(startup):
+    """Run the actual display gates. Model only the loader and the stock info producer."""
+    m = startup.machine
+    _, core, elf = startup.libraries['libCarPlayCore.so']
+    utils = 0x30000000
+    image = family_b_display()[1]
+    m.map_image(elf.data, core)
+    m.map_image(image, utils)
+    width = utils + Elf(image).symbol('ScreenStreamSetWidthHeight')
+    def resolve(cpu):
+        if cpu.get(0) != 0xffffffff:
+            raise AssertionError('Unexpected symbol scope')
+        cpu.external_return(startup.elf.symbol(startup.text(cpu.get(1))))
+    startup.externals[core + 0x67e0] = lambda cpu: cpu.uc.reg_write(UC_ARM_REG_PC, width)
+    startup.externals[utils + 0x139c4] = resolve
+    return core, utils
+
+
 class NativeStartupTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -625,10 +652,24 @@ EXPORT int ehr_test_receive(int stop_first) {
                 self.assertEqual(listener.events.count('join'), 1)
 
     def test_secondary_screen_callbacks_use_cores_inner_stream_through_stop(self):
+        self._exercise_screen_callbacks()
+
+    def test_family_b_display_delivers_frames_to_native_renderer(self):
+        self._exercise_screen_callbacks(family_b=True)
+
+    def _exercise_screen_callbacks(self, family_b=False):
         owner, inner, other = OBJECT + 0xc00, OBJECT + 0x1400, OBJECT + 0x1500
-        listener = ListenerLifecycle(self.image, self.libraries, owner=owner, renderer=True)
+        libraries = family_b_libraries() if family_b else self.libraries
+        listener = ListenerLifecycle(self.image, libraries, owner=owner, renderer=True)
         m = listener.machine
-        # May 2026 Core creates ScreenStream here and clears the slot only after Stop.
+        # Model Core's inner stream slot; no OEM transport runs in this test.
+        start, process_data, stop = 'ehr_screen_start', 'ehr_screen_process', 'ehr_screen_stop'
+        if family_b:
+            core, base = map_family_b(listener)
+            utils = Elf(family_b_display()[1])
+            def entry(name):
+                return base + utils.symbol('ScreenStream' + name)
+            start, process_data, stop = entry('Start'), entry('ProcessData'), entry('Stop')
         m.put(listener.outer + 0x2f0, inner)
         config, packet = OBJECT + 0x1600, OBJECT + 0x1700
         header = bytes.fromhex('00000001 6742001ff40680b720 00000001 68ce3c80')
@@ -636,7 +677,13 @@ EXPORT int ehr_test_receive(int stop_first) {
         m.uc.mem_write(packet, payload)
         for screen, address in ((inner, config), (other, config + 0x40)):
             m.uc.mem_write(address, header)
-            m.put(screen + 8, 1, address, len(header), 0, 4, 832, 720)
+            m.put(screen + 12, address, len(header), 0, 4)
+            if not family_b:
+                m.put(screen + 8, 1)
+                m.put(screen + 28, 832, 720)
+            else:
+                listener.call(entry('SetDelegateContext'), screen, 1)
+                listener.call(entry('SetWidthHeight'), screen, 832, 720)
 
         token = 0x123456789abcdef0
         calls, completed, buffers = [], [], {}
@@ -685,7 +732,7 @@ EXPORT int ehr_test_receive(int stop_first) {
         completion = listener.external(lambda: completed.append(m.get(0)) or 0)
 
         def process(screen):
-            result = listener.call('ehr_screen_process', screen, packet, len(payload), 0,
+            result = listener.call(process_data, screen, packet, len(payload), 0,
                                    123, 456, 0, completion, screen)
             self.assertEqual(completed, [screen])
             completed.clear()
@@ -693,25 +740,34 @@ EXPORT int ehr_test_receive(int stop_first) {
             return result
 
         rejected = -6700 & 0xffffffff
-        self.assertEqual(listener.call('ehr_screen_start', other), rejected)
-        self.assertEqual(listener.call('ehr_screen_start', inner), 0)
+        self.assertEqual(listener.call(start, other), rejected)
+        self.assertEqual(listener.call(start, inner), 0)
         self.assertEqual(process(inner), 0)
         self.assertEqual(listener.properties['sys.ehr.status'], 'receiving')
         self.assertEqual(process(other), rejected)
-        listener.call('ehr_screen_stop', other)
+        listener.call(stop, other)
         self.assertNotIn(config, listener.freed)
         self.assertEqual(process(inner), 0)
         expected = ['started', ('frame', 1, token), ('frame', 0, token)]
         self.assertEqual(calls, expected)
 
-        self.assertEqual(listener.alternate(5, owner), 1)
-        self.assertEqual(listener.call('ehr_screen_start', inner), rejected)
+        if family_b:
+            for who, kind, handled in ((owner, 110, False), (other, 111, False), (owner, 111, True)):
+                m.set(13, STACK)
+                m.set(5, who)
+                m.set(12, kind)
+                target = m.run(core + 0xf766, {core + 0xf76a, core + 0xf786}, listener.externals)
+                self.assertEqual(target, core + (0xf786 if handled else 0xf76a))
+                self.assertEqual(listener.alternate(4, owner), int(not handled))
+        else:
+            self.assertEqual(listener.alternate(5, owner), 1)
+        self.assertEqual(listener.call(start, inner), rejected)
         self.assertEqual(process(inner), rejected)
         self.assertEqual(calls, expected)
-        listener.call('ehr_screen_stop', inner)
+        listener.call(stop, inner)
         self.assertEqual(m.words(inner + 12, 1), (0,))
         self.assertEqual(calls, expected + [('stopped', token)])
-        listener.call('ehr_screen_stop', inner)
+        listener.call(stop, inner)
         m.put(listener.outer + 0x2f0, 0)
         listener.receive()  # The worker's fallback must not stop the same token again.
         self.assertEqual(listener.freed.count(config), 1)
@@ -772,6 +828,64 @@ EXPORT int ehr_test_receive(int stop_first) {
         self.assertIn((1, 'AirPlayReceiverSessionGetDispatchQueue'), startup.bindings)
         self.assertIn((2, 'CFRetain'), startup.bindings)
         self.assertIn((2, 'dispatch_async_f'), startup.bindings)
+
+    def test_family_b_display_selection_and_feature_offer_through_both_gates(self):
+        startup = DisplayStartup(self.image, family_b_libraries())
+        self.assertEqual(startup.initialize(), 1)
+        core, _ = map_family_b(startup)
+        m = startup.machine
+        startup.call('Java_ev_homeroutes_Bridge_ready', OBJECT, OBJECT + 0x100)
+        primary = {'type': 110, 'widthPixels': 1920, 'heightPixels': 720}
+        main = startup.object(dict(primary))
+        for choice, suffix in [('map', '/map'), ('card', '/instructioncard'), ('both', '')]:
+            startup.settings = 'map-content=' + choice
+            info = startup.object({'displays': startup.object([main])})
+            startup.externals[core + 0x91fc] = lambda cpu: cpu.external_return(info)
+            for _ in range(2):
+                m.run(core + 0x9c20, {core + 0x9c24}, startup.externals)
+                self.assertEqual(m.get(0), info)
+                self.assertEqual(m.get(13), STACK)
+                first, second = startup.objects[startup.objects[info]['displays']]
+                self.assertEqual(first, main)
+                self.assertEqual(startup.objects[main], primary)
+                self.assertEqual(startup.objects[second]['type'], 111)
+                self.assertEqual(startup.objects[second]['initialURL'], 'maps:/car/instrumentcluster' + suffix)
+
+        old, alt = OBJECT + 0x1200, OBJECT + 0x1300
+        m.uc.mem_write(old + 8, b'other\0')
+        m.uc.mem_write(alt + 8, b'altScreen\0')
+        for offer in (False, True):
+            request = startup.object({'features': startup.object([old, alt] if offer else [old])})
+            reply = startup.object({'enabledFeatures': startup.object([old])})
+            m.put(STACK + 0x70, request)
+            m.put(STACK + 0x58, reply)
+            for _ in range(2):
+                m.run(core + 0x124b8, {core + 0x124be}, startup.externals)
+                self.assertEqual(m.get(0), core + 0x200c8)
+                self.assertEqual(m.get(13), STACK)
+                enabled = startup.objects[startup.objects[reply]['enabledFeatures']]
+                self.assertEqual([startup.text(p + 8) for p in enabled],
+                                 ['other', 'altScreen'] if offer else ['other'])
+
+    def test_family_b_idle_and_full_teardown_preserve_the_primary_display(self):
+        owner = OBJECT + 0xc00
+        listener = ListenerLifecycle(self.image, family_b_libraries(), owner=owner, renderer=True)
+        core, _ = map_family_b(listener)
+        m = listener.machine
+        for who, primary, expected in [(owner, 0, 1), (OBJECT, 0, 0), (OBJECT, 7, 7)]:
+            m.set(0, OBJECT)
+            m.set(10, who)
+            m.put(OBJECT + 0x16c4, primary)
+            m.run(core + 0xd97a, {core + 0xd980}, listener.externals)
+            self.assertEqual(m.get(6), expected)
+            self.assertEqual(m.words(OBJECT + 0x16c4, 1), (primary,))
+        for who in (OBJECT, owner):
+            m.set(5, who)
+            m.set(9, 0x12345)
+            m.run(core + 0xf802, {core + 0xf806}, listener.externals)
+            self.assertEqual(m.registers()[:2], [who, 0x12345])
+            self.assertEqual(m.get(13), STACK)
+            self.assertEqual(listener.alternate(4, owner), int(who != owner))
 
     def test_secondary_map_selection_preserves_primary_and_is_idempotent(self):
         startup = DisplayStartup(self.image, self.libraries)

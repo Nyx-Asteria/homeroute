@@ -72,10 +72,13 @@ public final class HomeSurfaceTest {
             return true;
         }
         void visibility(int generation, boolean visible) throws Exception {
+            callback(HomeSurface.VISIBILITY,generation,visible);
+        }
+        void callback(int code, int generation, boolean visible) throws Exception {
             Parcel data=Parcel.obtain();
             try {
                 data.writeInterfaceToken(HomeSurface.TOKEN); data.writeInt(generation); data.writeInt(visible ? 1 : 0);
-                owner.transact(1,data,null,IBinder.FLAG_ONEWAY);
+                owner.transact(code,data,null,IBinder.FLAG_ONEWAY);
             } finally { data.recycle(); }
         }
     }
@@ -196,10 +199,30 @@ public final class HomeSurfaceTest {
         check(replacement.disconnects == 0 && overlay.getAlpha() == 1,"Old receiver death hid the replacement");
         status("visible");
 
+        replacement.callback(HomeSurface.REPLACE,replacement.serial-1,false);
+        ui.runAll(); ui.runDelayed();
+        check(parent.children.get(1) == overlay && overlay.getAlpha() == 1,"Stale failure replaced live map");
+        replacement.callback(HomeSurface.REPLACE,replacement.serial,false);
+        ui.runAll();
+        check(parent.children.size() == 1 && parent.children.get(0) == original && overlay.listener == null,
+            "Allocation failure did not return to stock Home");
+        ui.runDelayed();
+        TextureView fresh=(TextureView)parent.children.get(1);
+        check(fresh != overlay && fresh.getAlpha() == 0,"Recovery reused failed window or showed stale map");
+        fresh.surface=new SurfaceTexture(5);
+        fresh.listener.onSurfaceTextureAvailable(fresh.surface,800,480);
+        check(replacement.sends == 2,"Fresh window never reached receiver");
+        replacement.callback(HomeSurface.REPLACE,replacement.serial,false);
+        ui.runAll(); ui.runDelayed();
+        check(parent.children.get(1) == fresh && replacement.disconnects == 1,"Persistent failure looped");
+        fallsBack(original,context,"Persistent allocation failure");
+        replacement.visibility(replacement.serial,true); ui.runAll();
+        opensMaps(original,context);
+        overlay=fresh;
         replacement.alive=false;
         fallsBack(original,context,"Visible overlay whose receiver died before notification");
         replacement.death.binderDied(); ui.runAll();
-        check(replacement.disconnects == 1 && overlay.getAlpha() == 0,"Current receiver death did not reveal stock map");
+        check(replacement.disconnects == 2 && overlay.getAlpha() == 0,"Current receiver death did not reveal stock map");
         status("disconnected");
         original.attachment.onViewDetachedFromWindow(original); ui.runAll();
         lookups=ServiceManager.lookups;

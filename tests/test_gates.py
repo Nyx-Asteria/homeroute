@@ -1,8 +1,11 @@
 """Execute ARM gates from the current install ZIP: python tests/test_gates.py (requires Unicorn)."""
 import configparser
+from functools import cache
 from pathlib import Path
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 import zipfile
 
@@ -18,7 +21,7 @@ try:
     )
 except ImportError as error:
     raise RuntimeError('Unicorn is required; use the test-only .local/testdeps environment') from error
-from native_patch import Elf, gate_image, packaged_image
+from native_patch import Elf, gate_image, packaged_image, patch, receiver_inputs, replay_family_b_display
 
 REGS = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
         UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
@@ -28,21 +31,32 @@ STACK = 0x70008000
 OBJECT = 0x71000100
 RETURN = 0x72000000
 HANDLER = RETURN + 0x100
+FAMILY_B = ROOT / '.local/firmware-crawl/native-replay/september-family-observed-k5-1.0.27'
+NDK_BIN = ROOT / '.local/toolchain/android-ndk-r21e/toolchains/llvm/prebuilt/windows-x86_64/bin'
+
+
+@cache
+def family_b_display(*, core=False):
+    path = FAMILY_B / ('libCarPlayCore.so' if core else 'libCarPlayUtils.so')
+    if not path.is_file():
+        raise unittest.SkipTest('Provide the authorized Family B replay fixture')
+    source = path.read_bytes()
+    with tempfile.TemporaryDirectory() as directory:
+        obj = Path(directory) / 'display.o'
+        elf = obj.with_suffix('.elf')
+        subprocess.run([NDK_BIN / 'clang.exe', '--target=armv7a-linux-androideabi19', '-mthumb',
+                        '-DFAMILY_B_DISPLAY', *(['-DCORE'] if core else []), '-c', ROOT / 'native/gates.S', '-o', obj],
+                       check=True, timeout=30)
+        subprocess.run([NDK_BIN / 'ld.lld.exe', '-static', '--no-dynamic-linker', '-e', 'info_gate' if core else 'bridge_gate',
+                        '-T', ROOT / '.local/build/gates.ld', '-o', elf, obj], check=True, timeout=30)
+        gate, symbols = gate_image(elf)
+    return source, replay_family_b_display(source, gate, symbols), symbols
 
 
 class Machine:
     def __init__(self, image):
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-        elf = Elf(image)
-        pages = set()
-        for p in elf.ph:
-            if p[0] != 1:
-                continue
-            for page in range(p[2] & ~4095, (p[2] + p[5] + 4095) & ~4095, 4096):
-                if page not in pages:
-                    self.uc.mem_map(page, 4096)
-                    pages.add(page)
-            self.uc.mem_write(p[2], image[p[1]:p[1] + p[4]])
+        self.map_image(image, 0)
         self.uc.mem_map(STACK - 0x8000, 0x10000)
         self.uc.mem_map(OBJECT & ~4095, 8192)
         self.uc.mem_map(RETURN, 4096)
@@ -53,6 +67,18 @@ class Machine:
         self.set(13, STACK)
         self.set(14, RETURN | 1)
         self.calls = []
+
+    def map_image(self, image, base):
+        pages = set()
+        for p in Elf(image).ph:
+            if p[0] != 1:
+                continue
+            address = base + p[2]
+            for page in range(address & ~4095, (address + p[5] + 4095) & ~4095, 4096):
+                if page not in pages:
+                    self.uc.mem_map(page, 4096)
+                    pages.add(page)
+            self.uc.mem_write(address, image[p[1]:p[1] + p[4]])
 
     def get(self, i):
         return self.uc.reg_read(REGS[i])
@@ -131,22 +157,33 @@ class GateTests(unittest.TestCase):
         return Machine(self.images[kind][0 if original else 1])
 
     def test_primary_width_height_only_writes_normal_fields(self):
-        m = self.machine('utils')
+        self._primary_dimensions(self.images['utils'][1], 0x3708)
+
+    def _primary_dimensions(self, image, setter):
+        m = Machine(image)
         m.set(0, OBJECT)
         m.set(1, 1920)
         m.set(2, 720)
         before = m.registers()
         expected = bytearray(m.uc.mem_read(OBJECT, 256))
         struct.pack_into('<II', expected, 0x1c, 1920, 720)
-        m.run(0x3708, {RETURN})
+        m.run(setter, {RETURN})
         self.assertEqual(m.registers(), before)
         self.assertEqual(m.uc.mem_read(OBJECT, 256), expected)
         self.assertEqual(m.calls, [])
 
     def test_primary_video_prologues_match_stock_exactly(self):
-        for site, resume in [(0x41dc, 0x41e2), (0x42a0, 0x42a4), (0x3c54, 0x3c58)]:
+        self._primary_video(*self.images['utils'][:2], 0x41dc, 0x42a0, 0x3c54, 0x4144)
+
+    def test_family_b_primary_video_matches_stock(self):
+        original, revised, _ = family_b_display()
+        self._primary_dimensions(revised, 0x13e30)
+        self._primary_video(original, revised, 0x14904, 0x149c8, 0x1437c, 0x1486c)
+
+    def _primary_video(self, original, revised, start, stop, process, helper):
+        for site, resume in [(start, start+6), (stop, stop+4), (process, process+4)]:
             with self.subTest(site=hex(site)):
-                machines = [self.machine('utils', original=value) for value in (True, False)]
+                machines = [Machine(original), Machine(revised)]
                 for m in machines:
                     m.set(0, OBJECT)
                     m.put(OBJECT + 8, 0x12345678)
@@ -156,7 +193,7 @@ class GateTests(unittest.TestCase):
                         self.assertEqual(cpu.get(13), STACK - 8)
                         self.assertEqual(cpu.words(STACK - 8, 2), (args[3], RETURN | 1))
                         cpu.external_return(0x7351)
-                    m.run(site, {resume}, {0x4144: stock_start})
+                    m.run(site, {resume}, {helper: stock_start})
                 stock, gated = machines
                 # LR/r12 are call scratch; the original saved LR and complete stack must match.
                 self.assertEqual(gated.registers()[:12], stock.registers()[:12])
@@ -167,13 +204,118 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(gated.uc.mem_read(OBJECT, 256), stock.uc.mem_read(OBJECT, 256))
                 self.assertEqual(gated.calls, stock.calls)
 
+    def test_old_core_marker_is_declined_without_writing_or_dispatching(self):
+        m = self.machine('utils')
+        m.set(0, 1)
+        m.set(1, 3)
+        m.run(0x3708, {RETURN})
+        self.assertEqual(m.get(0), 0)
+        self.assertEqual(m.calls, [])
+
+    def test_display_bridge_with_matching_missing_or_unpatched_utils(self):
+        base = 0x10000000
+        table = self.images['core'][2]
+        for case in ('matched', 'missing handler', 'stock', 'Family B', 'stock Family B'):
+            with self.subTest(case=case):
+                m = self.machine('core')
+                other = case.endswith('Family B')
+                images = family_b_display() if other else self.images['utils']
+                m.map_image(images[0 if case.startswith('stock') else 1], base)
+                stack = bytes(m.uc.mem_read(STACK, 256))
+                before = m.registers()
+
+                def resolve_plt(cpu):
+                    cpu.uc.reg_write(UC_ARM_REG_PC, base + (0x13e31 if other else 0x3709))
+
+                def lookup(cpu):
+                    self.assertEqual(bytes(cpu.uc.mem_read(cpu.get(1), 13)), b'ehr_dispatch\0')
+                    cpu.external_return(HANDLER | 1 if case == 'matched' else 0)
+
+                def handler(cpu):
+                    self.assertEqual(cpu.registers()[:2], [1, 3])
+                    self.assertEqual(cpu.words(cpu.get(2), 4),
+                                     (before[11], before[7], m.words(STACK + 0x58, 1)[0], before[10]))
+                    cpu.external_return(1)
+
+                target = m.run(0x11718, {table[5] & ~1, table[6] & ~1},
+                               {table[2]: resolve_plt, base + 0x33fc: lookup, HANDLER: handler})
+                self.assertEqual(target, table[6 if case == 'matched' else 5] & ~1)
+                self.assertEqual(m.calls, [table[2]] +
+                                 ([base + 0x33fc] if case in ('matched', 'missing handler') else []) +
+                                 ([HANDLER] if case == 'matched' else []))
+                before[0] = 1 if case == 'matched' else table[3]
+                self.assertEqual(m.registers(), before)
+                self.assertEqual(m.uc.mem_read(STACK, 256), stack)
+
+    def test_replay_cannot_be_used_as_an_install_pair(self):
+        source, _, symbols = family_b_display()
+        with self.assertRaises(ValueError):
+            receiver_inputs(FAMILY_B)
+        with self.assertRaisesRegex(ValueError, 'exact reviewed'):
+            patch(source, 'utils', bytearray(), symbols)
+        with self.assertRaisesRegex(ValueError, 'cannot be packaged'):
+            patch(self.images['utils'][0], 'utils', bytearray(), symbols)
+        with self.assertRaisesRegex(ValueError, 'gate required'):
+            replay_family_b_display(source, *gate_image(ROOT / '.local/build/utils.elf'))
+        with self.assertRaisesRegex(ValueError, 'reviewed Family B'):
+            replay_family_b_display(source[:-1], bytearray(), symbols)
+
+    def test_family_b_control_replay_excludes_stream_setup_and_rejects_mixed_inputs(self):
+        source, revised, symbols = family_b_display(core=True)
+        self.assertEqual(source[0x117a0:0x117ac], revised[0x117a0:0x117ac])
+        with self.assertRaisesRegex(ValueError, 'exact reviewed'):
+            patch(source, 'core', bytearray(), symbols)
+        with self.assertRaisesRegex(ValueError, 'cannot be packaged'):
+            patch(self.images['core'][0], 'core', bytearray(), symbols)
+        with self.assertRaisesRegex(ValueError, 'matching gate'):
+            replay_family_b_display(source, bytearray(), family_b_display()[2])
+        with self.assertRaisesRegex(ValueError, 'matching gate'):
+            replay_family_b_display(family_b_display()[0], bytearray(), symbols)
+
+    def test_family_b_control_falls_back_with_missing_or_mismatched_display(self):
+        base = 0x10000000
+        for name, image, setter in [('A', self.images['utils'][1], 0x3709),
+                                    ('stock B', family_b_display()[0], 0x13e31),
+                                    ('no handler', family_b_display()[1], 0x13e31)]:
+            with self.subTest(name=name):
+                m = Machine(family_b_display(core=True)[1])
+                m.map_image(image, base)
+                def resolve(cpu):
+                    cpu.uc.reg_write(UC_ARM_REG_PC, base + setter)
+                externals = {0x67e0: resolve, base + 0x139c4: lambda cpu: cpu.external_return(0)}
+                m.set(12, 111)
+                before = m.registers()
+                stack = bytes(m.uc.mem_read(STACK, 256))
+                self.assertEqual(m.run(0xf766, {0xf76a, 0xf786}, externals), 0xf76a)
+                before[14] = 11  # OEM sub.w lr,r12,#100
+                self.assertEqual(m.registers(), before)
+                self.assertEqual(m.uc.mem_read(STACK, 256), stack)
+                self.assertEqual(m.calls, [0x67e0] + ([base + 0x139c4] if name == 'no handler' else []))
+
     def test_secondary_dispatch_and_missing_symbols(self):
-        for site, symbol in [(0x3708, 'ehr_dispatch'), (0x41dc, 'ehr_screen_start'),
-                             (0x42a0, 'ehr_screen_stop'), (0x3c54, 'ehr_screen_process')]:
+        self._secondary_dispatch(self.images['utils'][1], 0x33fc, 0x41dc, 0x42a0, 0x3c54)
+
+    def test_family_b_secondary_dispatch_and_missing_symbols(self):
+        image = family_b_display()[1]
+        self._secondary_dispatch(image, 0x139c4, 0x14904, 0x149c8, 0x1437c)
+        m = Machine(image)
+        m.set(0, STACK)
+        m.set(1, 0xb101)
+        m.set(2, OBJECT)
+        def lookup(cpu):
+            self.assertEqual(bytes(cpu.uc.mem_read(cpu.get(1), 13)), b'ehr_dispatch\0')
+            cpu.external_return(HANDLER | 1)
+        m.run(0x13e30, {HANDLER}, {0x139c4: lookup})
+        self.assertEqual(m.registers()[:3], [1, 1, OBJECT])
+        self.assertEqual(m.get(13), STACK)
+
+    def _secondary_dispatch(self, image, resolver, start, stop, process):
+        for site, symbol in [(start, 'ehr_screen_start'), (stop, 'ehr_screen_stop'),
+                             (process, 'ehr_screen_process')]:
             for available in (True, False):
                 with self.subTest(symbol=symbol, available=available):
-                    m = self.machine('utils')
-                    m.set(0, 1 if site == 0x3708 else OBJECT)
+                    m = Machine(image)
+                    m.set(0, OBJECT)
                     m.put(OBJECT + 8, 1)
                     args = m.registers()
                     state = bytes(m.uc.mem_read(OBJECT, 256))
@@ -190,14 +332,14 @@ class GateTests(unittest.TestCase):
                         self.assertEqual(cpu.get(14), RETURN | 1)
                         self.assertEqual(cpu.uc.mem_read(STACK, 256), stack)
                         cpu.external_return(0x7654)
-                    m.run(site, {RETURN}, {0x33fc: lookup, HANDLER: handler})
-                    expected = 0x7654 if available else (0 if site == 0x3708 else 0xffffe5d4)
+                    m.run(site, {RETURN}, {resolver: lookup, HANDLER: handler})
+                    expected = 0x7654 if available else 0xffffe5d4
                     self.assertEqual(m.get(0), expected)
                     self.assertEqual(m.registers()[4:12], args[4:12])
                     self.assertEqual(m.get(13), STACK)
                     self.assertEqual(m.uc.mem_read(STACK, 256), stack)
                     self.assertEqual(m.uc.mem_read(OBJECT, 256), state)
-                    self.assertEqual(m.calls, [0x33fc, HANDLER] if available else [0x33fc])
+                    self.assertEqual(m.calls, [resolver, HANDLER] if available else [resolver])
 
     def test_core_info_original_result_and_arguments(self):
         original, revised, table = self.images['core']
@@ -211,7 +353,7 @@ class GateTests(unittest.TestCase):
                     self.assertEqual(cpu.registers()[:4], args[:4])
                     cpu.external_return(result)
                 def bridge(cpu):
-                    self.assertEqual(cpu.registers()[:3], [1, 1, result])
+                    self.assertEqual(cpu.registers()[:3], [cpu.get(13), 0xa101, result])
                     self.assertEqual(cpu.get(13) % 8, 0)
                     cpu.external_return(0xdead)
                 m.run(info_site, {table[1] & ~1}, {table[0] & ~1: info, table[2] & ~1: bridge})
@@ -230,7 +372,7 @@ class GateTests(unittest.TestCase):
         before = m.registers()
         stack = bytes(m.uc.mem_read(STACK, 256))
         def bridge(cpu):
-            self.assertEqual(cpu.registers()[:2], [1, 2])
+            self.assertEqual(cpu.registers()[:2], [cpu.get(13), 0xa102])
             self.assertEqual(cpu.words(cpu.get(2), 2), (0x10203040, 0x50607080))
             self.assertEqual(cpu.get(13) % 8, 0)
             cpu.external_return(0xdead)
@@ -249,7 +391,7 @@ class GateTests(unittest.TestCase):
                 before = m.registers()
                 stack = bytes(m.uc.mem_read(STACK, 256))
                 def bridge(cpu):
-                    self.assertEqual(cpu.registers()[:2], [1, 3])
+                    self.assertEqual(cpu.registers()[:2], [cpu.get(13), 0xa103])
                     self.assertEqual(cpu.words(cpu.get(2), 4),
                                      (before[11], before[7], 0x50607080, before[10]))
                     self.assertEqual(cpu.get(13) % 8, 0)
@@ -264,7 +406,7 @@ class GateTests(unittest.TestCase):
 
     def _idle_bridge(self, owner, response):
         def bridge(cpu):
-            self.assertEqual(cpu.registers()[:2], [1, 4])
+            self.assertEqual(cpu.registers()[:2], [cpu.get(13), 0xa104])
             self.assertEqual(cpu.words(cpu.get(2), 1), (owner,))
             self.assertEqual(cpu.get(13) % 8, 0)
             cpu.external_return(response)
@@ -332,7 +474,7 @@ class GateTests(unittest.TestCase):
                 stack = bytes(gated.uc.mem_read(STACK, 256))
 
                 def bridge(cpu):
-                    self.assertEqual(cpu.registers()[:2], [1, 5])
+                    self.assertEqual(cpu.registers()[:2], [cpu.get(13), 0xa105])
                     self.assertEqual(cpu.words(cpu.get(2), 1), (OBJECT,))
                     self.assertEqual(cpu.get(13) % 8, 0)
                     cpu.external_return(response)
@@ -367,7 +509,7 @@ class GateTests(unittest.TestCase):
                 gated.uc.reg_write(UC_ARM_REG_CPSR, (cpsr & ~nzcvq) | flags)
 
                 def bridge(cpu):
-                    self.assertEqual(cpu.registers()[:2], [1, 5])
+                    self.assertEqual(cpu.registers()[:2], [cpu.get(13), 0xa105])
                     self.assertEqual(cpu.words(cpu.get(2), 1), (OBJECT,))
                     self.assertEqual(cpu.get(13) % 8, 0)
                     cpsr = cpu.uc.reg_read(UC_ARM_REG_CPSR)

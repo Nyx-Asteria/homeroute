@@ -27,7 +27,31 @@
     pop {r12,pc}
 .endm
 
+/* A missing or older Utils sees an ordinary writable width/height destination.
+ * Its width store signals that nobody handled us. */
+#ifdef FAMILY_B_DISPLAY
+.global family_b_display
+family_b_display:
+.equ DISPLAY_ABI, 0xb1
+#else
+.equ DISPLAY_ABI, 0xa1
+#endif
 #ifdef CORE
+.macro call_bridge op
+    sub sp,#40
+    mov r0,sp
+    movw r1,#((DISPLAY_ABI << 8) | \op)
+    movs r3,#0
+    str r3,[sp,#0x1c]
+    target r3,2
+    blx r3
+    ldr r3,[sp,#0x1c]
+    add sp,#40
+    cmp r3,#0
+    it ne
+    movne r0,#0
+.endm
+
 /* Table: original info, info return, private bridge PLT, log category,
  * setup return, unsupported-stream return, next-stream return,
  * idle predicate return, handled teardown return, stock teardown return,
@@ -41,10 +65,7 @@ info_gate:
     mov r4,r0
     cbz r0,1f
     mov r2,r0
-    movs r0,#1
-    movs r1,#1
-    target r3,2
-    blx r3
+    call_bridge 1
 1:  mov r0,r4
     pop {r4,lr}
     resume 1
@@ -57,15 +78,13 @@ setup_gate:
     ldr r1,[sp,#(32+0x58)]
     push {r0,r1}
     mov r2,sp
-    movs r0,#1
-    movs r1,#2
-    target r3,2
-    blx r3
+    call_bridge 2
     add sp,#8
     pop {r0-r5,r12,lr}
     target r0,3
     resume 4
 
+#ifndef FAMILY_B_DISPLAY
 .global stream_gate
 .thumb_func
 stream_gate:
@@ -77,10 +96,7 @@ stream_gate:
     str r0,[sp,#8]
     str r10,[sp,#12]
     mov r2,sp
-    movs r0,#1
-    movs r1,#3
-    target r3,2
-    blx r3
+    call_bridge 3
     str r0,[sp,#16]
     add sp,#16
     pop {r0-r7,r12,lr}
@@ -88,6 +104,7 @@ stream_gate:
     target r0,3
     resume 5
 1:  resume 6
+#endif
 
 .global idle_gate
 .thumb_func
@@ -99,10 +116,7 @@ idle_gate:
     sub sp,#4
     str r10,[sp]
     mov r2,sp
-    movs r0,#1
-    movs r1,#4
-    target r3,2
-    blx r3
+    call_bridge 4
     cmp r0,#0
     it ne
     movne r0,#1
@@ -120,10 +134,7 @@ idle_gate:
     str r3,[sp,#4]
 .endif
     mov r2,sp
-    movs r0,#1
-    movs r1,#5
-    target r3,2
-    blx r3
+    call_bridge 5
 .if \preserve_flags
     ldr r3,[sp,#4]
     msr APSR_nzcvq,r3
@@ -154,17 +165,27 @@ teardown_session_gate:
     resume 10
 #else
 /* Table: dlsym PLT, stock StartScreenStream, Start resume,
- * Stop resume, Process resume. The bridge marker cannot be a valid CF pointer. */
+ * Stop resume, Process resume. */
 .global bridge_gate
 .thumb_func
 bridge_gate:
     cmp r0,#1
-    beq 1f
-    str r1,[r0,#0x1c]
+    beq 2f
+    cmp r0,sp
+    bne 1f
+    lsrs r3,r1,#8
+    cmp r3,#DISPLAY_ABI
+    bne 1f
+    movs r0,#1
+    uxtb r1,r1
+    adr.w r12,dispatch_name
+    b resolve_bridge
+1:  str r1,[r0,#0x1c]
     str r2,[r0,#0x20]
     bx lr
-1:  adr.w r12,dispatch_name
-    b resolve_bridge
+    /* Old Core supplied an invalid destination. Never pass it to stock. */
+2:  movs r0,#0
+    bx lr
 
 .global start_gate
 .thumb_func

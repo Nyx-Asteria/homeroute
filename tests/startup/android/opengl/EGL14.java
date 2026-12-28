@@ -10,7 +10,7 @@ public final class EGL14 {
         EGL_SURFACE_TYPE=0x3033, EGL_WINDOW_BIT=4, EGL_PBUFFER_BIT=1, EGL_RED_SIZE=0x3024,
         EGL_GREEN_SIZE=0x3023, EGL_BLUE_SIZE=0x3022, EGL_ALPHA_SIZE=0x3021, EGL_NONE=0x3038,
         EGL_CONTEXT_CLIENT_VERSION=0x3098, EGL_WIDTH=0x3057, EGL_HEIGHT=0x3056,
-        EGL_SUCCESS=0x3000, EGL_BAD_NATIVE_WINDOW=0x300b, EGL_BAD_SURFACE=0x300d,
+        EGL_SUCCESS=0x3000, EGL_BAD_ALLOC=0x3003, EGL_BAD_NATIVE_WINDOW=0x300b, EGL_BAD_SURFACE=0x300d,
         EGL_CONTEXT_LOST=0x300e;
     public static int initializations, destroyedSurfaces, destroyedContexts, terminations, swaps;
     // API19 AOSP EGL display references include an existing primary renderer.

@@ -142,12 +142,17 @@ public final class Bridge {
         if (target != surface || token != session || (value && !sessionOpen)) return;
         notifyVisible(value);
     }
+    static synchronized void requestReplacement(Surface failed) {
+        if (owner != null && failed == surface) notifyHome(HomeSurface.REPLACE, false);
+    }
     private static void notifyVisible(boolean value) {
-        if (owner == null || showing == value) return;
+        if (owner != null && showing != value) notifyHome(HomeSurface.VISIBILITY, value);
+    }
+    private static void notifyHome(int code, boolean value) {
         Parcel data=Parcel.obtain();
         try {
             data.writeInterfaceToken(HomeSurface.TOKEN); data.writeInt(serial); data.writeInt(value ? 1 : 0);
-            owner.transact(1,data,null,IBinder.FLAG_ONEWAY); showing=value;
+            owner.transact(code,data,null,IBinder.FLAG_ONEWAY); showing=value;
         } catch (RemoteException e) {
             owner.unlinkToDeath(death,0);
             owner=null; surface=null; showing=false;

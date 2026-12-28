@@ -86,9 +86,12 @@ def main():
     parser.add_argument('--ndk', type=Path, default=ROOT/'.local/toolchain/android-ndk-r21e/toolchains/llvm/prebuilt/windows-x86_64')
     parser.add_argument('--sdk', type=Path, default=os.environ.get('ANDROID_HOME'))
     parser.add_argument('--ffmpeg-archive', type=Path)
-    parser.add_argument('--bak', type=Path, default=Path(os.environ['TEMP'])/'bak')
+    parser.add_argument('--bak', type=Path)
     parser.add_argument('--nemesis', type=Path, default=ROOT.parent/'hmg_nemesis')
     args=parser.parse_args()
+    receiver=native_patch.receiver_inputs(args.receiver)
+    temp=Path(os.environ['TEMP'])
+    bak=args.bak or temp/'bak'
     BUILD.mkdir(parents=True,exist_ok=True)
     stage_package(ROOT/'package', PACKAGE, ROOT)
     clang=args.ndk/'bin/clang.exe'
@@ -112,7 +115,7 @@ def main():
         run(clang,*arm,*(['-DCORE'] if kind=='core' else []),'-c',ROOT/'native/gates.S','-o',obj)
         run(lld,'-static','--no-dynamic-linker','-e','info_gate' if kind=='core' else 'bridge_gate','-T',linker,'-o',elf,obj)
         gate,symbols=native_patch.gate_image(elf)
-        source=(args.receiver/library).read_bytes()
+        source=receiver[kind]
         patched=native_patch.patch(source,kind,gate,symbols)
         (BUILD/library).write_bytes(patched)
         (PACKAGE/('files/'+kind+'.delta')).write_bytes(native_patch.delta(source,patched))
@@ -127,16 +130,16 @@ def main():
     run('javac','--release','8','-cp',android,'-d',classes,*sources)
     jar=BUILD/'homeroutes.jar'
     run('jar','cf',jar,'-C',classes,'.')
-    r8=Path(os.environ['TEMP'])/'jdkdl/r8.jar'
+    r8=temp/'jdkdl/r8.jar'
     run('java','-cp',r8,'com.android.tools.r8.D8','--release','--min-api','17','--lib',android,'--output',dex,jar)
-    run('java','-jar',args.bak/'baksmali.jar','d','-a','17','-o',smali,dex/'classes.dex')
+    run('java','-jar',bak/'baksmali.jar','d','-a','17','-o',smali,dex/'classes.dex')
     # Assemble these classes into a standalone lab harness jar too, without installing it.
     with zipfile.ZipFile(BUILD/'homeroutes-dex.jar','w',zipfile.ZIP_DEFLATED) as archive:
         archive.write(dex/'classes.dex','classes.dex')
     porter=BUILD/'porter'; porter.mkdir(exist_ok=True)
     dependencies=['dexlib2-2.5.2.jar','smali-2.5.2.jar','baksmali-2.5.2.jar',
                   'util-2.5.2.jar','antlr-runtime-3.5.2.jar','asm-9.1.jar','stringtemplate-3.2.1.jar']
-    deps=os.pathsep.join(str(args.bak/'jars'/name) for name in dependencies)
+    deps=os.pathsep.join(str(bak/'jars'/name) for name in dependencies)
     deps+=os.pathsep+os.pathsep.join(str(ROOT/'.local/toolchain/porter'/name) for name in
         ('guava-27.1-android.jar','failureaccess-1.0.1.jar'))
     run('javac','--release','8','-cp',deps,'-d',porter,
@@ -145,7 +148,7 @@ def main():
     for app in ('Launcher_WP3','HKMC_DiPO'):
         stock=BUILD/(app+'-stock'); edited=BUILD/(app+'-patched')
         if stock.exists(): shutil.rmtree(stock)
-        run('java','-jar',args.bak/'baksmali.jar','x','-a','17','-d',args.stock/'framework',
+        run('java','-jar',bak/'baksmali.jar','x','-a','17','-d',args.stock/'framework',
             '-o',stock,args.stock/('app/'+app+'.odex'))
         if edited.exists(): shutil.rmtree(edited)
         shutil.copytree(stock,edited)
@@ -170,7 +173,7 @@ def main():
         run('java','-cp',cp,'porter.Pack',stock,edited,PACKAGE/'files/porter',app,args.stock/('app/'+app+'.apk'))
         installed=BUILD/(app+'-installed')
         if installed.exists(): shutil.rmtree(installed)
-        run('java','-jar',args.bak/'baksmali.jar','x','-a','17','-d',args.stock/'framework',
+        run('java','-jar',bak/'baksmali.jar','x','-a','17','-d',args.stock/'framework',
             '-o',installed,args.receiver/(app+'.odex'))
         run('java','-cp',cp,'porter.Pack',stock,edited,PACKAGE/'files/porter',app,
             args.stock/('app/'+app+'.apk'),installed)

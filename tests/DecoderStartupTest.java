@@ -83,6 +83,9 @@ public final class DecoderStartupTest {
         final List<String> events=new ArrayList<String>();
         @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
             data.enforceInterface(HomeSurface.TOKEN);
+            if (code == HomeSurface.REPLACE) {
+                events.add(data.readInt()+":replace"); return true;
+            }
             events.add(data.readInt()+":"+(data.readInt()!=0)); return true;
         }
         void expect(String... values) {
@@ -370,7 +373,11 @@ public final class DecoderStartupTest {
             check(send(session,false) == (error == EGL14.EGL_CONTEXT_LOST ? -1 : 0),
                 "Wrong packet result for window failure");
         }
-        owner.expect("12:true","12:false"); next.expect();
+        owner.expect("12:true","12:false");
+        if (error == EGL14.EGL_BAD_ALLOC) {
+            next.expect("13:replace");
+            next.events.clear();
+        } else next.expect();
         status(stage+" 0x"+Integer.toHexString(error)+" failed");
         if (error == EGL14.EGL_CONTEXT_LOST) {
             check(DecoderFixture.live.isEmpty(),"Fatal context loss retained decoder");
@@ -399,6 +406,29 @@ public final class DecoderStartupTest {
         check("".equals(SystemProperties.values.get("sys.ehr.java")),"Successful presentation retained current failure");
         DecoderFixture.results.add(1);
         check(send(session,false) == 0 && EGL14.swaps == 3,"Live video did not resume after replacement");
+    }
+
+    private void allocationReconnect() throws Exception {
+        initialize();
+        Owner owner=new Owner();
+        long session=start();
+        EGL14.createError=EGL14.EGL_BAD_ALLOC;
+        register(owner,10); gl.runAll();
+        owner.expect("10:replace");
+        EGL14.createError=EGL14.EGL_BAD_ALLOC;
+        register(owner,11); gl.runAll();
+        owner.expect("10:replace","11:replace");
+        EGL14.createError=EGL14.EGL_BAD_ALLOC;
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(session,true) == 0,"Missing Home window blocked initial video");
+        DecoderFixture.results.add(1);
+        check(send(session,false) == 0 && EGL14.swaps == 0,"Retried failed allocation per frame");
+        Bridge.stopped(session); gl.runAll();
+        long next=start();
+        DecoderFixture.results.add(0); DecoderFixture.results.add(1);
+        check(send(next,true) == 0 && EGL14.swaps == 1,"Reconnect left Home stranded");
+        owner.expect("10:replace","11:replace","11:replace","11:true");
+        check(EGL14.initializations == 1 && EGL14.primaryAlive,"Window retry rebuilt shared graphics");
     }
 
     private void targetBindFailure() throws Exception {
@@ -546,7 +576,7 @@ public final class DecoderStartupTest {
         Surface decoderTarget=DecoderFixture.surface;
         boolean lost=operation.startsWith("lost-");
         if ("window".equals(operation)) {
-            EGL14.createError=0x3003; // EGL_BAD_ALLOC must not strand the renderer without a window.
+            EGL14.createError=0x3005; // EGL_BAD_CONFIG is not a temporary window failure.
             Surface oldTarget=target;
             owner=new Owner(); target=register(owner,25); gl.runAll();
             check(oldTarget.released,"Fatal window allocation leaked replaced target");
@@ -691,6 +721,7 @@ public final class DecoderStartupTest {
             case "gl-draw": test.glError(false); break;
             case "diagnostics": test.diagnostics(); break;
             case "target-bind": test.targetBindFailure(); break;
+            case "allocation-reconnect": test.allocationReconnect(); break;
             case "context": test.contextLoss(args[1],args[2]); break;
             case "context-before-packet": test.contextBeforePacket(); break;
             case "dimensions": test.dimensions(); break;

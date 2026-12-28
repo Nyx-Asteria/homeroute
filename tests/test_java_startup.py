@@ -169,11 +169,17 @@ class JavaStartupTests(unittest.TestCase):
 
     def test_window_loss_recovers_without_restarting_stream(self):
         for operation in ('create', 'bind', 'swap'):
-            for error in ('0x300b', '0x300d'):
+            errors = ('0x300b', '0x300d')
+            if operation == 'create':
+                errors += ('0x3003',)
+            for error in errors:
                 with self.subTest(operation=operation, error=error):
                     subprocess.run([self.java, '-ea', '-classpath', self.classpath,
                         'ev.homeroutes.DecoderStartupTest', 'window', operation, error],
                         check=True, timeout=10)
+
+    def test_reconnect_after_repeated_home_allocation_failure(self):
+        self.decoder_case('allocation-reconnect')
 
     def test_surface_replaced_during_failed_swap_recovers_cached_frame(self):
         subprocess.run([self.java, '-ea', '-classpath', self.classpath,
