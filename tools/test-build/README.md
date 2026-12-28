@@ -35,6 +35,11 @@ still apply; this is not a compatibility bypass.
 
 ## Outputs and validation
 
+The install ZIP declares the verified widget APK as a native NEMESIS APK app entry.
+Install ccNC test version 2.1.2.1001 or later first, then the HomeRoute package;
+NEMESIS manages the embedded companion APK installation and removal. A separate
+widget APK is also included for debugging.
+
 The workflow uploads the install ZIP, widget APK, rebuilt FFmpeg source and
 relink ZIP, SHA256SUMS and source commit from a pinned toolchain. Versions
 increase with the run number, and test artifacts are retained for 14 days.

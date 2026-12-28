@@ -50,15 +50,19 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          repository: Nyx-Asteria/homeroute
-          ref: ${{ needs.resolve.outputs.sha }}
-          path: source
-          persist-credentials: false
+      - name: Clone trusted fork branches with native Git object format
+        env:
+          EXPECTED_AUTOMATION: ${{ github.sha }}
+          EXPECTED_SOURCE: ${{ needs.resolve.outputs.sha }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The fork uses SHA-256 Git objects. A normal clone negotiates the
+          # remote object format; checkout's default empty SHA-1 init does not.
+          git clone --depth 1 --branch stable https://github.com/Nyx-Asteria/homeroute.git automation
+          if ($LASTEXITCODE -ne 0 -or (git -C automation rev-parse HEAD) -ne $env:EXPECTED_AUTOMATION) { throw 'Build automation changed during checkout; dispatch the latest stable workflow.' }
+          git clone --depth 1 --branch feature/ccnc-widget https://github.com/Nyx-Asteria/homeroute.git source
+          if ($LASTEXITCODE -ne 0 -or (git -C source rev-parse HEAD) -ne $env:EXPECTED_SOURCE) { throw 'Integration branch changed during checkout; rebuild the latest revision.' }
       - uses: actions/checkout@v5
         with:
           repository: xwtk/hmg_nemesis
@@ -103,9 +107,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $bak = Join-Path $env:RUNNER_TEMP 'bak'
           New-Item -ItemType Directory -Path "$bak/jars" -Force | Out-Null
-          & mvn -B -q -f tools/test-build/baksmali-pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy-dependencies "-DoutputDirectory=$bak/jars"
+          & mvn -B -q -f automation/tools/test-build/baksmali-pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy-dependencies "-DoutputDirectory=$bak/jars"
           if ($LASTEXITCODE -ne 0) { throw 'Could not resolve pinned Java tools.' }
-          python tools/test-build/prepare-baksmali.py $bak source
+          python automation/tools/test-build/prepare-baksmali.py $bak source
           if ($LASTEXITCODE -ne 0) { throw 'Porter toolchain preparation failed.' }
           & java -jar "$bak/baksmali.jar" --version
           if ($LASTEXITCODE -ne 0) { throw 'baksmali CLI validation failed.' }
@@ -146,7 +150,7 @@ jobs:
             Remove-Item Env:HOMEROUTE_WIDGET_STORE_PASS,Env:HOMEROUTE_WIDGET_KEY_PASS
             $ndk = Join-Path $env:ANDROID_HOME 'ndk/21.4.7075529/toolchains/llvm/prebuilt/windows-x86_64'
             $version = "1.0.2.$(1000 + [int]$env:GITHUB_RUN_NUMBER)"
-            python ../tools/test-build/build-release.py --source . --baseline "$env:RUNNER_TEMP/homeroute-1.0.0.zip" --sdk $env:ANDROID_HOME --ndk $ndk --bak "$env:RUNNER_TEMP/bak" --ffmpeg "$env:RUNNER_TEMP/ffmpeg-6.1.7.tar.xz" --widget dist/homeroute-ccnc-widget.apk --nemesis ../hmg_nemesis --version $version
+            python ../automation/tools/test-build/build-release.py --source . --baseline "$env:RUNNER_TEMP/homeroute-1.0.0.zip" --sdk $env:ANDROID_HOME --ndk $ndk --bak "$env:RUNNER_TEMP/bak" --ffmpeg "$env:RUNNER_TEMP/ffmpeg-6.1.7.tar.xz" --widget dist/homeroute-ccnc-widget.apk --nemesis ../hmg_nemesis --version $version
             if ($LASTEXITCODE -ne 0) { throw 'Release-derived native/Porter test build failed.' }
             Remove-Item dist/homeroute-ccnc-widget.apk
             git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt

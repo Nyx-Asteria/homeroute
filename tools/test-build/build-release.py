@@ -98,6 +98,28 @@ def build(args):
     stage_package(root/"package", staging, root)
     cert = verify_widget(args.widget, args.sdk)
     stage_ccnc_variant(staging, cert, args.version)
+    # Declare the companion using NEMESIS's native APK lifecycle, not a
+    # custom package-manager script. The certificate pin was read from this
+    # exact APK, which is also included as a standalone build artifact.
+    descriptor = staging/"NEMESIS.data"
+    text = descriptor.read_text(encoding="utf8")
+    if "[app.1]" in text or text.count("[patch.1]") != 1:
+        raise ValueError("Unexpected app or patch section")
+    text = text.replace("[patch.1]", "[app.1]\nkind=apk\npath=files/homeroute-widget.apk\n"
+                        "package=dev.nyx.homeroute\n\n[patch.1]")
+    # Test suite depends on the first widget-SDK build of ccNC, not a stock release.
+    prefix = "depends="
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith(prefix):
+            if "ccnc.gen5w" in line:
+                raise ValueError("Unexpected existing ccNC dependency")
+            lines[index] += ",ccnc.gen5w@>=2.1.2.1001"
+            break
+    else:
+        raise ValueError("Missing package dependencies")
+    descriptor.write_text("\n".join(lines)+"\n", encoding="utf8", newline="\n")
+    shutil.copyfile(args.widget, staging/"files/homeroute-widget.apk")
     old_delta = work/"released-HKMC_DiPO.delta"
     stage_baseline(args.baseline, root, staging, old_delta)
 
@@ -158,6 +180,11 @@ def build(args):
             raise ValueError("Stock Launcher patch slipped into ccNC package")
         if meta["patch.1"]["target"] != "/system/app/HKMC_DiPO.odex" or "!projection.carplay-ultra" not in meta["nemesis"]["depends"]:
             raise ValueError("ccNC package gates not preserved")
+        if (meta["app.1"].get("kind") != "apk" or meta["app.1"].get("package") != "dev.nyx.homeroute"
+                or meta["app.1"].get("path") != "files/homeroute-widget.apk"
+                or rebuilt.read("files/homeroute-widget.apk") != args.widget.read_bytes()
+                or "ccnc.gen5w@>=2.1.2.1001" not in meta["nemesis"]["depends"]):
+            raise ValueError("Packaged widget or ccNC dependency does not match test build")
     candidate.replace(output)
     shutil.copyfile(work/"codec/ffmpeg-source-and-relink.zip", output.with_name(output.stem+"-ffmpeg-source-and-relink.zip"))
     shutil.copyfile(args.widget, output.with_name(output.stem+"-widget.apk"))
