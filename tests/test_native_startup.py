@@ -539,7 +539,7 @@ EXPORT void ehr_test_prepare_listener(JavaVM *java_vm, void **callbacks, atomic_
     atomic_store(&alternate_owner, owner);
     if (owner) registered = &listener;
     vm = java_vm; current = &listener;
-    screen_cleanup = (void *)callbacks[0];
+    AirPlayReceiverSessionScreen_StopSession = (void *)callbacks[0];
     NetSocket_CreateWithNative = (void *)callbacks[1];
     NetSocket_Delete = (void *)callbacks[2];
     AirPlayReceiverSessionScreen_SetTimeSynchronizer = (void *)callbacks[3];
@@ -662,7 +662,6 @@ EXPORT int ehr_test_receive(int stop_first) {
         libraries = family_b_libraries() if family_b else self.libraries
         listener = ListenerLifecycle(self.image, libraries, owner=owner, renderer=True)
         m = listener.machine
-        # Model Core's inner stream slot; no OEM transport runs in this test.
         start, process_data, stop = 'ehr_screen_start', 'ehr_screen_process', 'ehr_screen_stop'
         if family_b:
             core, base = map_family_b(listener)
@@ -670,7 +669,36 @@ EXPORT int ehr_test_receive(int stop_first) {
             def entry(name):
                 return base + utils.symbol('ScreenStream' + name)
             start, process_data, stop = entry('Start'), entry('ProcessData'), entry('Stop')
-        m.put(listener.outer + 0x2f0, inner)
+            # Execute Core's lifecycle, including its ownership and cleanup order.
+            # Only socket creation, allocation, release and loader boundaries are modeled.
+            exports = libraries['libCarPlayCore.so'][2]
+            session_start = core + exports.symbol('AirPlayReceiverSessionScreen_StartSession')
+            session_stop = core + exports.symbol('AirPlayReceiverSessionScreen_StopSession')
+            released = []
+            def create(cpu):
+                cpu.put(cpu.get(0), inner)
+                cpu.external_return(0)
+            def loopback(cpu):
+                cpu.put(cpu.get(0), 43)
+                cpu.external_return(0)
+            def release(cpu):
+                self.assertEqual(cpu.get(0), inner)
+                self.assertEqual(cpu.words(inner + 12, 1), (0,))
+                released.append(inner)
+                cpu.external_return(0)
+            def close(cpu):
+                self.assertEqual(cpu.get(0), 43)
+                released.append(43)
+                cpu.external_return(0)
+            listener.externals.update({
+                core + 0x6528: loopback, core + 0x67f8: create,
+                core + 0x6804: lambda cpu: cpu.uc.reg_write(UC_ARM_REG_PC, entry('SetDelegateContext')),
+                core + 0x6810: lambda cpu: cpu.uc.reg_write(UC_ARM_REG_PC, start),
+                core + 0x6798: lambda cpu: cpu.uc.reg_write(UC_ARM_REG_PC, stop),
+                core + 0x5c4c: release, core + 0x645c: close,
+            })
+        else:
+            m.put(listener.outer + 0x2f0, inner)
         config, packet = OBJECT + 0x1600, OBJECT + 0x1700
         header = bytes.fromhex('00000001 6742001ff40680b720 00000001 68ce3c80')
         payload = bytes.fromhex('00000002 6522')
@@ -682,7 +710,8 @@ EXPORT int ehr_test_receive(int stop_first) {
                 m.put(screen + 8, 1)
                 m.put(screen + 28, 832, 720)
             else:
-                listener.call(entry('SetDelegateContext'), screen, 1)
+                if screen == other:
+                    listener.call(entry('SetDelegateContext'), screen, 1)
                 listener.call(entry('SetWidthHeight'), screen, 832, 720)
 
         token = 0x123456789abcdef0
@@ -741,7 +770,11 @@ EXPORT int ehr_test_receive(int stop_first) {
 
         rejected = -6700 & 0xffffffff
         self.assertEqual(listener.call(start, other), rejected)
-        self.assertEqual(listener.call(start, inner), 0)
+        if family_b:
+            self.assertEqual(listener.call(session_start, listener.outer, 1), 0)
+            self.assertEqual(m.words(listener.outer + 0x2f0, 1), (inner,))
+        else:
+            self.assertEqual(listener.call(start, inner), 0)
         self.assertEqual(process(inner), 0)
         self.assertEqual(listener.properties['sys.ehr.status'], 'receiving')
         self.assertEqual(process(other), rejected)
@@ -764,11 +797,17 @@ EXPORT int ehr_test_receive(int stop_first) {
         self.assertEqual(listener.call(start, inner), rejected)
         self.assertEqual(process(inner), rejected)
         self.assertEqual(calls, expected)
-        listener.call(stop, inner)
+        if family_b:
+            listener.call(session_stop, listener.outer)
+            listener.call(session_stop, listener.outer)
+            self.assertEqual(released, [inner, 43])
+            self.assertEqual(m.words(listener.outer + 0x2ec, 2), (0xffffffff, 0))
+        else:
+            listener.call(stop, inner)
+            listener.call(stop, inner)
+            m.put(listener.outer + 0x2f0, 0)
         self.assertEqual(m.words(inner + 12, 1), (0,))
         self.assertEqual(calls, expected + [('stopped', token)])
-        listener.call(stop, inner)
-        m.put(listener.outer + 0x2f0, 0)
         listener.receive()  # The worker's fallback must not stop the same token again.
         self.assertEqual(listener.freed.count(config), 1)
         self.assertEqual(calls, expected + [('stopped', token)])
@@ -991,6 +1030,7 @@ EXPORT int ehr_test_receive(int stop_first) {
 
     def test_missing_export_fails_closed_with_retained_name_then_retries(self):
         for symbol in ('CFDictionaryGetValue', 'AirPlayReceiverSessionScreen_Create',
+                       'AirPlayReceiverSessionScreen_StopSession',
                        'AirPlayReceiverSessionGetDispatchQueue', 'CFRetain', 'dispatch_async_f',
                        'kCFLArrayCallBacksCFLTypes', 'kCFLDictionaryKeyCallBacksCFLTypes',
                        'kCFLDictionaryValueCallBacksCFLTypes'):

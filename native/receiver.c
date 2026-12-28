@@ -54,6 +54,7 @@ API(AirPlayReceiverSessionScreen_SetSecurityInfo,int,(void*,const void*,const vo
 API(AirPlayReceiverSessionScreen_SetChaChaSecurityInfo,int,(void*,const void*,size_t));
 API(AirPlayReceiverSessionScreen_SetTimeSynchronizer,void,(void*,const void*));
 API(AirPlayReceiverSessionScreen_StartSession,int,(void*,void*));
+API(AirPlayReceiverSessionScreen_StopSession,void,(void*));
 API(AirPlayReceiverSessionScreen_ProcessFrames,int,(void*,void*,int));
 API(AirPlayReceiverSessionScreen_Delete,void,(void*));
 API(AirPlay_DeriveAESKeySHA512ForScreen,void,(const void*,size_t,uint64_t,void*,void*));
@@ -63,7 +64,6 @@ API(AirPlayReceiverSessionGetDispatchQueue,void*,(void*));
 API(dispatch_async_f,void,(void*,void*,void (*)(void*)));
 static CF array_callbacks, key_callbacks, value_callbacks;
 static int (*derive)(void*,int,uint64_t,unsigned,void*,void*);
-static void (*screen_cleanup)(void*);
 static void (*idle_update)(void*,CF);
 
 typedef uint64_t (*read_fn)(void*,uint32_t,uint32_t,void*,uint32_t,uint32_t,uint32_t,uint32_t);
@@ -228,7 +228,7 @@ done:
             dispatch_async_f(AirPlayReceiverSessionGetDispatchQueue(event->owner),event,reconcile_idle);
         }
     }
-    screen_cleanup(s->screen);
+    AirPlayReceiverSessionScreen_StopSession(s->screen);
     stopped(s->session);
     if (attached) (*vm)->DetachCurrentThread(vm);
     return 0;
@@ -534,6 +534,7 @@ EXPORT JNIEXPORT jboolean JNICALL Java_ev_homeroutes_Bridge_initialize(JNIEnv *e
     LOAD(core,AirPlayReceiverSessionScreen_Create); LOAD(core,AirPlayReceiverSessionScreen_Setup);
     LOAD(core,AirPlayReceiverSessionScreen_SetSecurityInfo); LOAD(core,AirPlayReceiverSessionScreen_SetChaChaSecurityInfo);
     LOAD(core,AirPlayReceiverSessionScreen_SetTimeSynchronizer); LOAD(core,AirPlayReceiverSessionScreen_StartSession);
+    LOAD(core,AirPlayReceiverSessionScreen_StopSession);
     LOAD(core,AirPlayReceiverSessionScreen_ProcessFrames); LOAD(core,AirPlayReceiverSessionScreen_Delete);
     LOAD(core,AirPlay_DeriveAESKeySHA512ForScreen); LOAD(coreutils,NetSocket_CreateWithNative); LOAD(coreutils,NetSocket_Delete); LOAD(coreutils,UpTicks);
     LOAD_FROM(coreutils,array_callbacks,"kCFLArrayCallBacksCFLTypes");
@@ -545,7 +546,7 @@ EXPORT JNIEXPORT jboolean JNICALL Java_ev_homeroutes_Bridge_initialize(JNIEnv *e
     if(!dladdr((void*)AirPlayReceiverSessionScreen_Create,&identity)) { LOG("Cannot locate receiver base"); __system_property_set("sys.ehr.status","core-base-failed"); return JNI_FALSE; }
     core_base=(uintptr_t)identity.dli_fbase;
     /* Exact-build guards in the package patcher cover these private stock entry points. */
-    derive=(void*)(core_base+0xf015); screen_cleanup=(void*)(core_base+0x14481);
+    derive=(void*)(core_base+0xf015);
     idle_update=(void*)(core_base+0xd8e1);
     __system_property_set("sys.ehr.status","jni:vm");
     if((*e)->GetJavaVM(e,&vm)!=JNI_OK) { LOG("Cannot obtain receiver Java VM"); return JNI_FALSE; }
