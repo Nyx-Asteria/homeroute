@@ -116,12 +116,28 @@ jobs:
           $ffmpeg = Join-Path $env:RUNNER_TEMP 'ffmpeg-6.1.7.tar.xz'
           Invoke-WebRequest -Uri 'https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz' -OutFile $ffmpeg
           if ((Get-FileHash $ffmpeg -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08') { throw 'FFmpeg source hash mismatch.' }
-          if (-not (Get-Command make.exe -ErrorAction SilentlyContinue)) {
-            choco install make -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'GNU Make installation failed.' }
-          }
-          $make = (Get-Command make.exe -ErrorAction Stop).Source
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MSYS
+          install: make gcc diffutils
+      - name: Select matching MSYS2 shell and make
+        shell: pwsh
+        env:
+          MSYS_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $bash = Join-Path $env:MSYS_ROOT 'usr/bin/bash.exe'
+          $make = Join-Path $env:MSYS_ROOT 'usr/bin/make.exe'
+          if (-not (Test-Path $bash) -or -not (Test-Path $make)) { throw 'MSYS2 tools missing' }
           "HOMEROUTE_MAKE=$make" >> $env:GITHUB_ENV
+          $codec = 'source/tools/build_codec.py'
+          $text = [IO.File]::ReadAllText((Resolve-Path $codec))
+          $old = "C:/Program Files/Git/usr/bin/bash.exe"
+          if (-not $text.Contains($old)) { throw 'Codec shell default changed' }
+          $text = $text.Replace($old, $bash.Replace('\','/'))
+          [IO.File]::WriteAllText((Resolve-Path $codec), $text)
+          & $bash --noprofile --norc -c 'export PATH=/usr/bin; make --version'
+          if ($LASTEXITCODE -ne 0) { throw 'MSYS2 preflight failed' }
       - name: Run host widget and lifecycle regression tests
         working-directory: source
         shell: pwsh
