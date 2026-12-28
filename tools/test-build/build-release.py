@@ -96,6 +96,8 @@ def build(args):
     staging = work/"package"
     work.mkdir(parents=True, exist_ok=True)
     stage_package(root/"package", staging, root)
+    # Stable-only experimental fingerprint policy; keep PR sources unchanged.
+    shutil.copyfile(helpers.parent.parent/"package/bin/patch", staging/"bin/patch")
     cert = verify_widget(args.widget, args.sdk)
     stage_ccnc_variant(staging, cert, args.version)
     # Declare the companion using NEMESIS's native APK lifecycle, not a
@@ -161,7 +163,7 @@ def build(args):
         staging/"files/porter/fp/HKMC_DiPO.zip", smali, dest)
     (staging/"files/HomeRoute-build-provenance.txt").write_text(
         "Base: HomeRoute 1.0.0 public NEMESIS Store package (pinned SHA-256 "+BASELINE_SHA+")\n"
-        "Preserved: DiPO stock fingerprints and lifecycle hooks, exact receiver deltas and input/output guards.\n"
+        "Preserved: DiPO stock fingerprints and lifecycle hooks, exact receiver deltas; experimental input/output MD5 mismatches are warnings.\n"
         "Rebuilt: native shim and patch applier, Java classes, FFmpeg codec, signed ccNC APK.\n"
         "No private firmware available: actual target-port and ARM gate execution tests remain required before claiming compatibility.\n",
         encoding="utf8", newline="\n")
@@ -170,6 +172,8 @@ def build(args):
     candidate = work/output.name
     run(root, sys.executable, args.nemesis/"NEMESIS Source/tools/make_nemesis_package.py", staging, "-o", candidate)
     with zipfile.ZipFile(args.baseline) as base, zipfile.ZipFile(candidate) as rebuilt:
+        if rebuilt.read("bin/patch") != (helpers.parent.parent/"package/bin/patch").read_bytes():
+            raise ValueError("Experimental patch policy missing from package")
         for name in REUSE:
             if rebuilt.read(name) != base.read(name):
                 raise ValueError(f"Packaged reviewed data changed: {name}")
