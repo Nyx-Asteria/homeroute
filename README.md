@@ -27,7 +27,7 @@
 
 HomeRoute is a [NEMESIS](https://github.com/xwtk/hmg_nemesis) package that shows a CarPlay map alongside the clock and vehicle widget on the stock Gen5W Home screen. The iPhone sends a separate map view. HomeRoute doesn't crop the main CarPlay display or draw directions on the car's own map.
 
-**HomeRoute 1.0.3** uses the package ID `homeroute`. Check [compatibility](#compatibility) before installing. Use the installer asset under [Releases](https://github.com/distantsoil/homeroute/releases), not GitHub’s **Download ZIP** for the source tree.
+**HomeRoute 1.0.4 (in development)** uses the package ID `homeroute`. Check [compatibility](#compatibility) before installing. Use the installer asset under [Releases](https://github.com/distantsoil/homeroute/releases), not GitHub’s **Download ZIP** for the source tree.
 
 ## Home screen
 
@@ -93,7 +93,7 @@ python tools/build.py --stock <decoded-system> --sdk <Android-SDK>
 
 The decoder build also needs Git Bash, GNU Make (`HOMEROUTE_MAKE` can select its executable) and the [FFmpeg 6.1.7 source archive](https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz) at `.local/ffmpeg-6.1.7.tar.xz` or supplied with `--ffmpeg-archive`. The builder checks the pinned archive hash before extracting it.
 
-Output: `dist/homeroute-1.0.3.zip`. The install ZIP carries exact-input binary deltas, its own decoder and Porter patches, not full OEM libraries. It includes the matching FFmpeg source and relink kit at `files/codec-notices/ffmpeg-source-and-relink.zip`. Decoder tests use host FFmpeg to generate silent synthetic video. Review video-patent obligations before publication.
+Output: `dist/homeroute-1.0.4.zip`. The install ZIP carries exact-input binary deltas, its own decoder and Porter patches, not full OEM libraries. It includes the matching FFmpeg source and relink kit at `files/codec-notices/ffmpeg-source-and-relink.zip`. Decoder tests use host FFmpeg to generate silent synthetic video. Review video-patent obligations before publication.
 
 Build before running `python -m unittest tests.test_gates tests.test_patch.PatchTests`. The ARM checks run against the receiver images reconstructed from the current install ZIP, not a separately generated patch.
 

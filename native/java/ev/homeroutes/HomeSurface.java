@@ -19,23 +19,34 @@ public final class HomeSurface implements View.OnAttachStateChangeListener,
         TextureView.SurfaceTextureListener, Runnable {
     static final String SERVICE = "homeroutes";
     static final String TOKEN = "homeroutes.Surface";
+    static final int VISIBILITY = 1, REPLACE = 2;
     private final TextureView original;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextureView overlay;
     private IBinder receiver;
     private IBinder.DeathRecipient receiverDeath;
-    private boolean attached;
+    private boolean attached, replacementPending;
     private int generation;
     private String status;
 
     private final Binder callback = new Binder() {
-        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-            if (Binder.getCallingUid() != 1000 || code != 1) return false;
+        @Override protected boolean onTransact(final int code, Parcel data, Parcel reply, int flags) {
+            if (Binder.getCallingUid() != 1000 || (code != VISIBILITY && code != REPLACE)) return false;
             data.enforceInterface(TOKEN);
             final int serial = data.readInt();
             final boolean visible = data.readInt() != 0;
             ui.post(new Runnable() { public void run() {
                 if (serial == generation && overlay != null && receiver != null) {
+                    if (code == REPLACE) {
+                        // Only one automatic replacement per uninterrupted failure.
+                        if (!replacementPending) {
+                            removeOverlay();
+                            replacementPending = true;
+                            retry();
+                        }
+                        return;
+                    }
+                    if (visible) replacementPending = false;
                     overlay.setAlpha(visible ? 1f : 0f);
                     status(visible ? "visible" : "hidden");
                 }
@@ -86,6 +97,10 @@ public final class HomeSurface implements View.OnAttachStateChangeListener,
     @Override public void onViewDetachedFromWindow(View view) {
         attached = false;
         ui.removeCallbacks(this);
+        removeOverlay();
+    }
+
+    private void removeOverlay() {
         disconnect();
         final TextureView old = overlay;
         overlay = null;
@@ -177,6 +192,7 @@ public final class HomeSurface implements View.OnAttachStateChangeListener,
 
     private void disconnect() {
         ++generation;
+        replacementPending = false;
         if (overlay != null) overlay.setAlpha(0f);
         status("disconnected");
         if (receiver != null) {

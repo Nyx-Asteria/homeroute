@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
-from native_patch import branch, delta, Elf, fingerprint, gate_image, packaged_image, patch
+from native_patch import branch, delta, Elf, fingerprint, gate_image, packaged_image, patch, receiver_inputs
 
 
 class PatchTests(unittest.TestCase):
@@ -37,6 +37,29 @@ class PatchTests(unittest.TestCase):
             damaged[old.offset(0x1171a if kind=='core' else 0x3708)]^=1
             with self.assertRaises(ValueError): patch(bytes(damaged),kind,gate,symbols)
             self.assertEqual((ROOT/'.local/car'/name).read_bytes(),original)
+
+    def test_receiver_inputs_require_a_complete_reviewed_pair(self):
+        car = ROOT / '.local/car'
+        core = (car / 'libCarPlayCore.so').read_bytes()
+        utils = (car / 'libCarPlayUtils.so').read_bytes()
+        self.assertEqual(receiver_inputs(car), {'core': core, 'utils': utils})
+
+        unknown = b'unrecognized receiver library'
+        for case, left, right in (
+            ('unknown pair', unknown, unknown),
+            ('unknown core', unknown, utils),
+            ('unknown utils', core, unknown),
+            ('missing core', None, utils),
+            ('missing utils', core, None),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                if left is not None:
+                    (directory / 'libCarPlayCore.so').write_bytes(left)
+                if right is not None:
+                    (directory / 'libCarPlayUtils.so').write_bytes(right)
+                with self.assertRaises(ValueError):
+                    receiver_inputs(directory)
 
     def test_unreviewed_inputs_are_refused_before_gate_mutation(self):
         for kind, name in [('core', 'libCarPlayCore.so'), ('utils', 'libCarPlayUtils.so')]:
@@ -71,15 +94,45 @@ class PatchTests(unittest.TestCase):
         encoded = delta(source, complete)
         source_id = fingerprint(source)
 
-        def package(image, payload):
+        utils = (ROOT / '.local/car/libCarPlayUtils.so').read_bytes()
+        utils_gate = ROOT / '.local/build/utils.elf'
+        revised = patch(utils, 'utils', *gate_image(utils_gate))
+        utils_delta = delta(utils, revised)
+        utils_row = f'utils|{fingerprint(utils)}|{fingerprint(revised)}\n'
+
+        def core_row(image):
+            return f'core|{source_id}|{fingerprint(image)}\n'
+
+        def package(rows, payload=encoded):
             buffer = BytesIO()
             with ZipFile(buffer, 'w') as archive:
-                archive.writestr('files/inputs', f'core|{source_id}|{fingerprint(image)}\n')
+                archive.writestr('files/inputs', rows)
                 archive.writestr('files/core.delta', payload)
+                archive.writestr('files/utils.delta', utils_delta)
             return ZipFile(buffer)
 
-        with package(complete, encoded) as archive:
+        core = core_row(complete)
+        manifest = core + utils_row
+        with package(manifest) as archive:
             self.assertEqual(packaged_image(archive, 'core', source, gate_elf), complete)
+            self.assertEqual(packaged_image(archive, 'utils', utils, utils_gate), revised)
+
+        for case, rows in (
+            ('missing utils', core),
+            ('duplicate utils', manifest + utils_row),
+            ('conflicting utils', manifest + core.replace('core|', 'utils|')),
+            ('unknown kind', core + utils_row.replace('utils|', 'other|')),
+            ('invalid before', core + utils_row.replace('utils|', 'utils|x')),
+            ('invalid after', manifest[:-2] + 'x\n'),
+            ('extra field', manifest[:-1] + '|extra\n'),
+            ('unterminated', manifest[:-1]),
+            ('CRLF', manifest[:-1] + '\r\n'),
+        ):
+            with self.subTest(case=case), package(rows) as archive, self.assertRaises(ValueError):
+                packaged_image(archive, 'core', source, gate_elf)
+
+        with package(utils_row) as archive, self.assertRaises(ValueError):
+            packaged_image(archive, 'utils', utils, utils_gate)
 
         # Keep the appended gates and matching fingerprints, but remove one call site.
         elf = Elf(source)
@@ -88,10 +141,10 @@ class PatchTests(unittest.TestCase):
                 start = elf.offset(site)
                 end = start + size
                 missing = complete[:start] + source[start:end] + complete[end:]
-                with package(missing, delta(source, missing)) as archive, self.assertRaises(ValueError):
+                with package(core_row(missing) + utils_row, delta(source, missing)) as archive, self.assertRaises(ValueError):
                     packaged_image(archive, 'core', source, gate_elf)
 
-        with package(complete, encoded[:-1]) as archive, self.assertRaises(ValueError):
+        with package(manifest, encoded[:-1]) as archive, self.assertRaises(ValueError):
             packaged_image(archive, 'core', source, gate_elf)
 
     def test_delta_round_trip(self):

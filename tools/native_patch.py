@@ -1,6 +1,7 @@
 """Build exact-input LivePatch deltas; no OEM library is included in the package."""
 from __future__ import annotations
 import hashlib
+import re
 import struct
 from pathlib import Path
 import zipfile
@@ -14,6 +15,18 @@ SUPPORTED_INPUTS = {
     'core': '1132fd7348ffe3d32352b1f4f91e3e80ebe3c9773efb7f4e77d2ca03ae030755',
     'utils': '6a033458fbba03471a32d3e55800f9da2cbf198cbfd42bb6af17cb0add8f13a5',
 }
+
+
+def receiver_inputs(directory: Path) -> dict[str, bytes]:
+    """Admit the effective core and utils as one reviewed pair."""
+    try:
+        inputs = {kind: (directory/name).read_bytes() for kind, name in LIBRARIES.items()}
+    except OSError as exc:
+        raise ValueError('Missing or unreadable receiver pair: core and utils required') from exc
+    digests = {kind: hashlib.sha256(data).hexdigest() for kind, data in inputs.items()}
+    if digests != SUPPORTED_INPUTS:
+        raise ValueError('Unsupported receiver pair: exact reviewed core and utils required')
+    return inputs
 
 
 class Elf:
@@ -95,17 +108,56 @@ def gate_image(path: Path):
     return bytearray(data[s[4]:s[4]+s[5]]), {k:v-base for k,v in symbols.items()}
 
 
+def _display_layout(elf, resolver):
+    width, process, start, stop, delegate = (
+        elf.symbol('ScreenStream' + name) & ~1 for name in
+        ('SetWidthHeight', 'ProcessData', 'Start', 'Stop', 'SetDelegateContext'))
+    elf.expect(delegate, bytes.fromhex('81607047'))
+    elf.expect(width, bytes.fromhex('c1610262'))
+    elf.expect(process, bytes.fromhex('2de9f04f'))
+    elf.expect(stop, bytes.fromhex('10b50446'))
+    # Both wrappers call the stock helper 0x98 bytes before Start.
+    elf.expect(start, bytes.fromhex('08b5fff7b1ff'))
+    table = [resolver, start-0x98+1, start+7, stop+5, process+5, 0, 0]
+    sites = [(width,'bridge_gate',4), (process,'process_gate',4),
+             (start,'start_gate',6), (stop,'stop_gate',4)]
+    return table, sites
+
+
+def replay_family_b_display(source: bytes, gate: bytearray, symbols: dict[str,int]) -> bytes:
+    """Replay display controls and rendering only; leave stream handling entirely stock."""
+    if 'family_b_display' not in symbols or 'stream_gate' in symbols:
+        raise ValueError('Family B display gate required')
+    digest = hashlib.sha256(source).hexdigest()
+    if digest == 'cf830c64e41af69430873a9f981782da55c8e65e40e7045b7af6ce77da5bbcc3' and 'info_gate' in symbols:
+        elf = Elf(source)
+        elf.expect(0x9c20, bytes.fromhex('fff7ecfa079b0546002b45d1d9f80400'))
+        elf.expect(0x124b8, bytes.fromhex('dff8f0077844'))
+        elf.expect(0xd97a, bytes.fromhex('00f5b6500679'))
+        elf.expect(0xf766, bytes.fromhex('acf1640e'))
+        elf.expect(0xf802, bytes.fromhex('28464946fdf7d3fb'))
+        # Slots 5 and 6 are unused: no stream gate is linked for this family.
+        table = [0x91fd, 0x9c25, 0x67e0, 0x200c8, 0x124bf, 0, 0, 0xd981, 0xf787, 0xf76b, 0xf807]
+        sites = [(0x9c20,'info_gate',4), (0x124b8,'setup_gate',6), (0xd97a,'idle_gate',6),
+                 (0xf766,'teardown_gate',4), (0xf802,'teardown_session_gate',4)]
+        return _install_gates(elf, gate, symbols, table, sites)
+    if digest == 'a06339351dcd9362d04e90ac1ec249bb57e907e410704dc97d7e4e83a1f5baa8' and 'bridge_gate' in symbols:
+        elf = Elf(source)
+        elf.expect(0x139c4, bytes.fromhex('00c68fe25fca8ce244f5bce5'))
+        return _install_gates(elf, gate, symbols, *_display_layout(elf, 0x139c4))
+    raise ValueError('Expected the reviewed Family B display library and matching gate')
+
+
 def patch(source: bytes, kind: str, gate: bytearray, symbols: dict[str,int]) -> bytes:
     if kind not in SUPPORTED_INPUTS:
         raise ValueError('Unknown patch kind')
     if hashlib.sha256(source).hexdigest() != SUPPORTED_INPUTS[kind]:
         raise ValueError(f'Unsupported {kind} input: exact reviewed library required')
+    if 'family_b_display' in symbols:
+        raise ValueError('Offline display gate cannot be packaged')
     elf = Elf(source)
-    loads = [p for p in elf.ph if p[0] == 1]
-    if len(loads) != 2 or loads[0][1:3] != (0, 0):
-        raise ValueError('Unsupported or already-extended library')
-    # These private ABIs are the inspected May 2026 build, not a universal firmware patch.
     if kind == 'core':
+        loads = [p for p in elf.ph if p[0] == 1]
         if elf.symbol('AirPlayReceiverSessionSetup') & ~1 != 0x10ed0:
             raise ValueError('Unsupported receiver ABI')
         candidates = [i for i in range(0, loads[0][4]-16, 2)
@@ -137,15 +189,16 @@ def patch(source: bytes, kind: str, gate: bytearray, symbols: dict[str,int]) -> 
         sites = [(info,'info_gate',4),(setup,'setup_gate',6),(stream,'stream_gate',4),
                  (idle,'idle_gate',6),(teardown,'teardown_gate',4),
                  (teardown_session,'teardown_session_gate',4)]
-    elif kind == 'utils':
-        if elf.symbol('ScreenStreamProcessData') & ~1 != 0x3c54:
-            raise ValueError('Unsupported screen ABI')
-        elf.expect(0x3708,bytes.fromhex('c1610262'))
-        elf.expect(0x3c54,bytes.fromhex('2de9f04f'))
-        elf.expect(0x42a0,bytes.fromhex('10b50446'))
-        elf.expect(0x41dc,bytes.fromhex('08b5'))
-        table = [0x33fc,0x4145,0x41e3,0x42a5,0x3c59,0,0]
-        sites = [(0x3708,'bridge_gate',4),(0x3c54,'process_gate',4),(0x41dc,'start_gate',6),(0x42a0,'stop_gate',4)]
+    else:
+        table, sites = _display_layout(elf, 0x33fc)
+    return _install_gates(elf, gate, symbols, table, sites)
+
+
+def _install_gates(elf, gate, symbols, table, sites):
+    source = elf.data
+    loads = [p for p in elf.ph if p[0] == 1]
+    if len(loads) != 2 or loads[0][1:3] != (0, 0):
+        raise ValueError('Unsupported or already-extended library')
     base = (max(len(source),max(p[2]+p[5] for p in loads))+4095)&~4095
     count=elf.phnum+1; code=base+count*32
     table_address=code+symbols['gate_table']
@@ -242,7 +295,8 @@ def packaged_image(archive: zipfile.ZipFile, kind: str, source: bytes, gate_elf:
     rows = _member(archive, 'files/inputs', 256).splitlines(keepends=True)
     identity = f'{kind}|{fingerprint(source)}|{fingerprint(image)}\n'.encode('ascii')
     names = {row.partition(b'|')[0] for row in rows}
-    if len(names) != len(rows) or not names <= {b'core', b'utils'} or identity not in rows:
+    if (len(names) != len(rows) or names != {b'core', b'utils'} or identity not in rows
+            or any(not re.fullmatch(rb'[a-z]+\|[0-9a-f]{32}\|[0-9a-f]{32}\n', row) for row in rows)):
         raise ValueError(f'Invalid files/inputs identity for {kind}')
     return image
 
@@ -251,6 +305,7 @@ if __name__ == '__main__':
     import sys
 
     package, receiver, build = map(Path, sys.argv[1:])
+    inputs = receiver_inputs(receiver)
     with zipfile.ZipFile(package) as archive:
-        for kind, library in LIBRARIES.items():
-            packaged_image(archive, kind, (receiver/library).read_bytes(), build/f'{kind}.elf')
+        for kind, source in inputs.items():
+            packaged_image(archive, kind, source, build/f'{kind}.elf')

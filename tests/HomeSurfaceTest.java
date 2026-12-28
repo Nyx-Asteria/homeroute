@@ -72,10 +72,13 @@ public final class HomeSurfaceTest {
             return true;
         }
         void visibility(int generation, boolean visible) throws Exception {
+            callback(HomeSurface.VISIBILITY,generation,visible);
+        }
+        void callback(int code, int generation, boolean visible) throws Exception {
             Parcel data=Parcel.obtain();
             try {
                 data.writeInterfaceToken(HomeSurface.TOKEN); data.writeInt(generation); data.writeInt(visible ? 1 : 0);
-                owner.transact(1,data,null,IBinder.FLAG_ONEWAY);
+                owner.transact(code,data,null,IBinder.FLAG_ONEWAY);
             } finally { data.recycle(); }
         }
     }
@@ -83,6 +86,44 @@ public final class HomeSurfaceTest {
         check(value.equals(SystemProperties.values.get("sys.ehr.home")),"Wrong retained Home stage");
         check("native-evidence".equals(SystemProperties.values.get("sys.ehr.status")),"Home masked native detail");
         check("java-evidence".equals(SystemProperties.values.get("sys.ehr.java")),"Home masked Java failure");
+    }
+    private static void replacementRearms(String event) throws Exception {
+        Handler ui=new Handler(Looper.getMainLooper());
+        Receiver receiver=new Receiver();
+        ServiceManager.service=receiver;
+        FrameLayout parent=new FrameLayout();
+        TextureView stock=stockView(new BroadcastContext());
+        parent.addView(stock,0,new FrameLayout.LayoutParams(new ViewGroup.MarginLayoutParams()));
+        HomeSurface.install(stock);
+        stock.attachment.onViewAttachedToWindow(stock); ui.runAll();
+        TextureView overlay=(TextureView)parent.children.get(1);
+        overlay.surface=new SurfaceTexture(1);
+        overlay.listener.onSurfaceTextureAvailable(overlay.surface,800,480);
+        receiver.callback(HomeSurface.REPLACE,receiver.serial,false); ui.runAll();
+        if ("detach".equals(event)) {
+            stock.attachment.onViewDetachedFromWindow(stock); ui.runDelayed();
+            check(parent.children.size() == 1,"Detached Home recreated an overlay");
+            stock.attachment.onViewAttachedToWindow(stock); ui.runAll();
+        } else ui.runDelayed();
+        overlay=(TextureView)parent.children.get(1);
+        overlay.surface=new SurfaceTexture(2);
+        overlay.listener.onSurfaceTextureAvailable(overlay.surface,800,480);
+        if ("visible".equals(event)) {
+            receiver.visibility(receiver.serial,true); ui.runAll();
+        } else if ("texture".equals(event)) {
+            overlay.listener.onSurfaceTextureDestroyed(overlay.surface);
+            overlay.surface=null; ui.runAll();
+            overlay.surface=new SurfaceTexture(3);
+            overlay.listener.onSurfaceTextureAvailable(overlay.surface,800,480);
+        } else if ("receiver".equals(event)) {
+            receiver.death.binderDied();
+            receiver=new Receiver(); ServiceManager.service=receiver;
+            ui.runAll(); ui.runDelayed();
+        }
+        receiver.callback(HomeSurface.REPLACE,receiver.serial,false); ui.runAll(); ui.runDelayed();
+        check(parent.children.size() == 2 && parent.children.get(1) != overlay && overlay.listener == null,
+            "Recovery remained blocked after "+event);
+        stock.attachment.onViewDetachedFromWindow(stock); ui.runAll();
     }
     public static void main(String[] args) throws Exception {
         SystemProperties.values.put("sys.ehr.status","native-evidence");
@@ -196,15 +237,36 @@ public final class HomeSurfaceTest {
         check(replacement.disconnects == 0 && overlay.getAlpha() == 1,"Old receiver death hid the replacement");
         status("visible");
 
+        replacement.callback(HomeSurface.REPLACE,replacement.serial-1,false);
+        ui.runAll(); ui.runDelayed();
+        check(parent.children.get(1) == overlay && overlay.getAlpha() == 1,"Stale failure replaced live map");
+        replacement.callback(HomeSurface.REPLACE,replacement.serial,false);
+        ui.runAll();
+        check(parent.children.size() == 1 && parent.children.get(0) == original && overlay.listener == null,
+            "Allocation failure did not return to stock Home");
+        ui.runDelayed();
+        TextureView fresh=(TextureView)parent.children.get(1);
+        check(fresh != overlay && fresh.getAlpha() == 0,"Recovery reused failed window or showed stale map");
+        fresh.surface=new SurfaceTexture(5);
+        fresh.listener.onSurfaceTextureAvailable(fresh.surface,800,480);
+        check(replacement.sends == 2,"Fresh window never reached receiver");
+        replacement.callback(HomeSurface.REPLACE,replacement.serial,false);
+        ui.runAll(); ui.runDelayed();
+        check(parent.children.get(1) == fresh && replacement.disconnects == 1,"Persistent failure looped");
+        fallsBack(original,context,"Persistent allocation failure");
+        replacement.visibility(replacement.serial,true); ui.runAll();
+        opensMaps(original,context);
+        overlay=fresh;
         replacement.alive=false;
         fallsBack(original,context,"Visible overlay whose receiver died before notification");
         replacement.death.binderDied(); ui.runAll();
-        check(replacement.disconnects == 1 && overlay.getAlpha() == 0,"Current receiver death did not reveal stock map");
+        check(replacement.disconnects == 2 && overlay.getAlpha() == 0,"Current receiver death did not reveal stock map");
         status("disconnected");
         original.attachment.onViewDetachedFromWindow(original); ui.runAll();
         lookups=ServiceManager.lookups;
         ui.runDelayed();
         check(ServiceManager.lookups == lookups,"Detached Home kept polling");
+        for (String event : new String[]{"visible","texture","receiver","detach"}) replacementRearms(event);
         System.out.println("Home diagnostics/ownership: passed (host boundary doubles)");
     }
 }
