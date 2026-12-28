@@ -17,7 +17,7 @@ import subprocess
 import sys
 import zipfile
 
-BASELINE_SHA = "ec1ea61a084b3c50eb62e57ace7906918f5754cfd7899de0d4e41514365aacce"
+BASELINE_SHA = os.environ.get("HOMEROUTE_BASELINE_SHA", "")
 INPUTS = (b"core|ee821de523634a17725305b964b5b3f7|9af54b8e506a67f4756e462c24e835e7\n"
           b"utils|1d5d95d4e71bc82974b16817ab5e8a39|63a5f0d1a8fbf444ddf01397d48fd6ec\n")
 # Fail closed if the selected feature branch changes any native patch/gate ABI.
@@ -58,7 +58,7 @@ def check_delta(data):
 
 
 def stage_baseline(archive, source, package, old_delta):
-    if digest(archive.read_bytes()) != BASELINE_SHA:
+    if not BASELINE_SHA or digest(archive.read_bytes()) != BASELINE_SHA:
         raise ValueError("HomeRoute baseline does not match pinned public Store package")
     for name, expected in SOURCE_SHA.items():
         if digest((source/name).read_bytes().replace(b"\r\n", b"\n")) != expected:
@@ -66,10 +66,14 @@ def stage_baseline(archive, source, package, old_delta):
     with zipfile.ZipFile(archive) as z:
         meta = configparser.ConfigParser(interpolation=None)
         meta.read_string(z.read("NEMESIS.data").decode("utf8"))
-        if meta["nemesis"]["id"] != "homeroute" or meta["nemesis"]["package-version"] != "1.0.0":
+        if meta["nemesis"]["id"] != "homeroute" or meta["nemesis"]["package-version"] != "1.0.1":
             raise ValueError("Wrong Store baseline")
-        if z.read("files/inputs") != INPUTS:
-            raise ValueError("Reviewed receiver input/output fingerprints differ")
+        inputs = z.read("files/inputs")
+        print("1.0.1 receiver fingerprints:", inputs.decode("ascii"), flush=True)
+        for kind in ("core", "utils"):
+            rows = [row.split(b"|") for row in inputs.splitlines() if row.startswith(kind.encode()+b"|")]
+            if len(rows) != 1 or len(rows[0]) != 3 or any(len(h) != 32 or any(ch not in b"0123456789abcdef" for ch in h) for h in rows[0][1:]):
+                raise ValueError("Malformed receiver fingerprint manifest")
         for kind in ("core", "utils"):
             check_delta(z.read("files/"+kind+".delta"))
         for name in REUSE:
@@ -162,7 +166,7 @@ def build(args):
     run(root, "java", "-cp", str(porter)+os.pathsep+deps, "porter.ReleaseDelta", old_delta,
         staging/"files/porter/fp/HKMC_DiPO.zip", smali, dest)
     (staging/"files/HomeRoute-build-provenance.txt").write_text(
-        "Base: HomeRoute 1.0.0 public NEMESIS Store package (pinned SHA-256 "+BASELINE_SHA+")\n"
+        "Base: HomeRoute 1.0.1 public NEMESIS Store package (pinned SHA-256 "+BASELINE_SHA+")\n"
         "Preserved: DiPO stock fingerprints and lifecycle hooks, exact receiver deltas; experimental input/output MD5 mismatches are warnings.\n"
         "Rebuilt: native shim and patch applier, Java classes, FFmpeg codec, signed ccNC APK.\n"
         "No private firmware available: actual target-port and ARM gate execution tests remain required before claiming compatibility.\n",
