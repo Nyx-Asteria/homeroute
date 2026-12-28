@@ -76,7 +76,7 @@ def stage_baseline(archive, source, package, old_delta):
         if inputs != INPUTS:
             raise ValueError("Official 1.0.1 receiver fingerprints changed")
         print("Verified official EV6 receiver fingerprints:", inputs.decode("ascii"), flush=True)
-        review = Path(__file__).with_name("k5-receiver-deltas.json").read_bytes()
+        review = Path(__file__).with_name("k5-receiver-deltas.json").read_bytes().replace(b"\r\n", b"\n")
         if digest(review) != K5_REVIEW_SHA:
             raise ValueError("Reviewed K5 delta manifest changed")
         k5 = json.loads(review)
