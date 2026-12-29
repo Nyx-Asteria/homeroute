@@ -22,20 +22,26 @@ fingerprint() {
     valid_hash "$hash"
 }
 
-fingerprint "$source" || exit 1
+invalid_manifest() {
+    print -r -- "HomeRoute: invalid receiver list; install refused."
+    exit 1
+}
+
+fingerprint "$source" || { print -r -- "HomeRoute: cannot fingerprint receiver ($kind)."; exit 1; }
 selected=
 seen=' '
 rows=0
 while IFS= read -r row; do
-    name=${row%%|*}
-    case "$name" in core|utils|core-b|utils-b) ;; *) exit 1 ;; esac
-    pair=${row#*|}
-    old=${pair%%|*}
-    new=${pair#*|}
-    valid_hash "$old" && valid_hash "$new" || exit 1
+    # In Android mksh, an unescaped pipe separates pattern alternatives.
+    name=${row%%\|*}
+    case "$name" in core|utils|core-b|utils-b) ;; *) invalid_manifest ;; esac
+    pair=${row#*\|}
+    old=${pair%%\|*}
+    new=${pair#*\|}
+    valid_hash "$old" && valid_hash "$new" || invalid_manifest
     # Check the entire manifest before applying a delta or returning unchanged.
     for field in "$name" "$old" "$new"; do
-        case "$seen" in *" $field "*) exit 1 ;; esac
+        case "$seen" in *" $field "*) invalid_manifest ;; esac
         seen="$seen$field "
     done
     rows=$((rows+1))
@@ -46,8 +52,8 @@ while IFS= read -r row; do
             fi ;;
     esac
     row=
-done < ./files/inputs || exit 1
-[ -z "$row" ] && [ "$rows" -eq 4 ] || exit 1
+done < ./files/inputs || invalid_manifest
+[ -z "$row" ] && [ "$rows" -eq 4 ] || invalid_manifest
 [ "$selected" = unchanged ] && exit 10
 if [ -z "$selected" ]; then
     print -r -- "HomeRoute: unsupported CarPlay receiver ($kind); install refused. Report the full head-unit Software Version and CarPlay/AA package version."

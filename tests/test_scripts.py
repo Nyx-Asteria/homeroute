@@ -89,8 +89,9 @@ p.write_text(json.dumps(state)); sys.exit(code)
             PYTHON=self.posix(sys.executable),MODEL=self.posix(self.path/'iptables.py'),RULES=str(self.rules))
         environment.update(overrides)
         # A bounded single service iteration uses an EXIT trap when its sleep fixture exits.
-        command='export PATH="$1:$PATH"; shift; sleep() { command sleep "$@" || exit "$?"; }; export -f sleep; bash "$@"'
-        return subprocess.run([self.shell,'-c',command,'--',self.posix(self.bin),self.posix(ROOT/file),*args],
+        command='export PATH="$1:$PATH"; shift; sleep() { command sleep "$@" || exit "$?"; }; export -f sleep; "$@"'
+        interpreter=os.environ.get('HOMEROUTE_PATCH_SHELL','bash') if file=='package/bin/patch' else 'bash'
+        return subprocess.run([self.shell,'-c',command,'--',self.posix(self.bin),interpreter,self.posix(ROOT/file),*args],
             text=True,capture_output=True,env=environment,cwd=self.path,timeout=10)
 
     def test_supported_firmware_and_refusals(self):
@@ -316,12 +317,25 @@ esac
         ):
             with self.subTest(case=case):
                 manifest.write_text(text,newline='\n')
-                self.assertEqual(self.run_script(*args).returncode,1)
+                result=self.run_script(*args)
+                self.assertEqual(result.returncode,1)
+                self.assertIn('invalid receiver list',result.stdout)
                 self.assertEqual(source.read_bytes(),before)
                 self.assertFalse((self.path/'apply-calls.json').exists())
         source.write_bytes(after)
         manifest.write_text(rows+core,newline='\n')
-        self.assertEqual(self.run_script(*args).returncode,1)
+        result=self.run_script(*args)
+        self.assertEqual(result.returncode,1)
+        self.assertIn('invalid receiver list',result.stdout)
+        self.assertFalse((self.path/'apply-calls.json').exists())
+
+    def test_patch_wrapper_reports_unreadable_input_without_applying(self):
+        source,target,_,_=self.patch_fixture()
+        source.unlink()
+        result=self.run_script('package/bin/patch','core',self.posix(source),self.posix(target))
+        self.assertEqual(result.returncode,1)
+        self.assertIn('cannot fingerprint receiver (core)',result.stdout)
+        self.assertFalse(target.exists())
         self.assertFalse((self.path/'apply-calls.json').exists())
 
     def test_patch_wrapper_rejects_wrong_output(self):
