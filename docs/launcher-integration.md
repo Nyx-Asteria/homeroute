@@ -1,10 +1,10 @@
 # Hosting a HomeRoute map in your launcher
 
-**Gen5W launcher developer guide · Android 4.4 / API 19 · 28 December 2026**
+**Gen5W launcher developer guide · HomeRoute 1.0.6 · Android 4.4 / API 19 · 29 December 2026**
 
-**Your launcher chooses where the map appears.** Give HomeRoute an Android `Surface` for that rectangle. HomeRoute draws the iPhone’s secondary CarPlay map into it. Your app keeps control of layout, gestures, themes and what the driver sees when the map is unavailable.
+**Can I show the map in my own launcher today?** [HomeRoute 1.0.6](https://github.com/distantsoil/homeroute/tree/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2) supports the factory Home screen only. You can build the map panel and test it with a local video source now. You cannot yet receive the live CarPlay feed in a third-party launcher.
 
-**Integration proposal.** [HomeRoute 1.0.1](https://github.com/distantsoil/homeroute/tree/86148e790befa5c690ffd130f81bc666e2465ae38376e732454d9bb0c7004f58) supports the factory Home screen. It does **not** expose a third-party SDK. You can build and test the map area today. A live feed requires a new, authorized connection from HomeRoute. The messages in this guide describe that connection, not existing API calls.
+**Integration proposal.** Your launcher would supply an Android `Surface` for the map rectangle. HomeRoute would draw the phone’s secondary display into it. Your app would control layout, gestures and fallback content. The proposed messages below are not a published SDK.
 
 ### Who owns what?
 
@@ -22,9 +22,9 @@ If your extension can only return text, icons, bitmaps or `RemoteViews`, the **l
 
 ## What HomeRoute already does
 
-### The handle goes one way, the pictures the other
+### How the factory launcher receives video
 
-On the factory Home screen, HomeRoute adds a view immediately above the existing navigation map. It copies the map’s layout and leaves the original beneath it. The vehicle artwork and fade stay in place. A custom launcher does not need to find or imitate that factory map. It supplies its own view instead.
+On factory Home, [HomeSurface](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/native/java/ev/homeroutes/HomeSurface.java#L112-L136) adds a transparent, non-clickable view above the navigation map and below the artwork and fade. The original map stays in place. A custom launcher would supply its own view instead.
 
 | Direction | What crosses the boundary |
 |---|---|
@@ -32,17 +32,44 @@ On the factory Home screen, HomeRoute adds a view immediately above the existing
 | HomeRoute to display | Decoded frames go to the surface through Android graphics buffers. No per-frame Binder messages, screenshots or polling. |
 | HomeRoute to launcher | Visibility changes. The fallback stays visible until the renderer has successfully presented a frame for the current target. |
 
+### What a tap does
+
+Since 1.0.3, the [map view’s `performClick()`](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/tools/build.py#L34-L61) handles taps without replacing the model-specific factory listener. With a visible phone map and a live receiver, [HomeSurface asks DiPO to open Maps](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/native/java/ev/homeroutes/HomeSurface.java#L65-L90). DiPO keeps its safety checks. If HomeRoute cannot handle the tap, the factory click behavior remains available.
+
+### How the mini-map recovers
+
+If creating the graphics window fails with `EGL_BAD_ALLOC`, [Video](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/native/java/ev/homeroutes/Video.java#L183-L225) hides the overlay and keeps decoding off-screen. [HomeSurface](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/native/java/ev/homeroutes/HomeSurface.java#L32-L55) makes one automatic replacement attempt per uninterrupted failure. A new window can show the cached frame without restarting CarPlay. Only a [successful buffer swap](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/native/java/ev/homeroutes/Video.java#L378-L404) for the current target and session reveals the overlay.
+
 ### Why a new interface is necessary
 
-The existing [Bridge](https://github.com/distantsoil/homeroute/blob/86148e790befa5c690ffd130f81bc666e2465ae38376e732454d9bb0c7004f58/native/java/ev/homeroutes/Bridge.java#L33-L69) only accepts Android system UID 1000. Selecting an app as the default Home does not grant that identity. Copying the factory client will not authorize an ordinary launcher. Keep the system-only check intact. Never ask a developer to run their app as root or sign it as a system app.
+The factory [Bridge](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/native/java/ev/homeroutes/Bridge.java#L33-L69) accepts only Android system UID 1000. Choosing a default Home app does not grant it that identity. Keep the restriction intact. Do not run a launcher as root or ask for system signing.
 
-HomeRoute’s [package descriptor](https://github.com/distantsoil/homeroute/blob/86148e790befa5c690ffd130f81bc666e2465ae38376e732454d9bb0c7004f58/package/NEMESIS.data#L13-L50) still requires compatible Launcher, DiPO and receiver files. `os=any` and `models=any` remove store filters, not the software checks. A different default launcher does not bypass installation requirements. This guide covers CarPlay maps, not Android Auto.
+## Check the installation before debugging the view
 
-### Source map for maintainers
+### One installer, two receiver families
 
-- [HomeSurface: layout and attachment](https://github.com/distantsoil/homeroute/blob/86148e790befa5c690ffd130f81bc666e2465ae38376e732454d9bb0c7004f58/native/java/ev/homeroutes/HomeSurface.java#L101-L164) shows how the factory client supplies a surface.
-- [Video: target replacement](https://github.com/distantsoil/homeroute/blob/86148e790befa5c690ffd130f81bc666e2465ae38376e732454d9bb0c7004f58/native/java/ev/homeroutes/Video.java#L197-L214) replaces the local rendering window without requesting a new phone stream.
-- [Video: presentation](https://github.com/distantsoil/homeroute/blob/86148e790befa5c690ffd130f81bc666e2465ae38376e732454d9bb0c7004f58/native/java/ev/homeroutes/Video.java#L371-L395) checks the target and session, draws and swaps buffers before reporting visibility.
+The [package](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/package/NEMESIS.data#L11-L59) requires NEMESIS 1.18.0+ and CarPlay/AA 1.0.27+. CarPlay Ultra conflicts. `models=any` and `os=any` remove listing filters, not compatibility checks. Changing the default launcher does not bypass them.
+
+LivePatch ports `Launcher_WP3` and `HKMC_DiPO`. The [installer](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/package/bin/patch#L30-L65) checks `libCarPlayCore.so` and `libCarPlayUtils.so` separately, using the files produced by CarPlay/AA. It picks the matching patch for each file automatically. Family A was observed on a US EV6 and B on a US K5. Neither the badge nor the firmware date identifies the family. An incomplete or mismatched pair leaves the secondary map off.
+
+### Which stage failed?
+
+Before **Retry** or **Remove**, save the exact Software Version, package versions, job result, `livepatch-homeroute.log` and both Porter reports. Match the latest attempt by time. A previous failure can remain in a successful installation’s log.
+
+| Symptom | What to check |
+|---|---|
+| Launcher reports `view/T;->onClick` missing | Check the attempted version. The 1.0.3 tap change removed that dependency. Other Porter conflicts still need investigation. |
+| 1.0.5 stops at `libCarPlayCore.so` | KitKat’s mksh could misread the receiver list before matching the file. 1.0.6 escapes the pipe separators. A generic patch failure alone does not prove a receiver mismatch. |
+| Explicit unsupported receiver error | Check the named library and CarPlay/AA version. Never add an unknown hash to force installation. An invalid list or fingerprint failure is a different error. |
+| Installed, but no map | After reboot, check LivePatch and the HomeRoute service. With CarPlay connected, compare [receiver, decoder, render and Home status](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/package/bin/status.sh#L1-L13). Receiving packets does not prove a visible map. |
+
+**Maintainer check:** Bash missed the 1.0.5 regression. Run the wrapper tests under mksh as well:
+
+```sh
+HOMEROUTE_PATCH_SHELL=mksh python3 tests/test_scripts.py -k patch_wrapper
+```
+
+**Canadian Ioniq 6:** On `CEEV.CAN.S5W_M.V015.011.260206`, the 1.0.6 USB install returned `rc=0`. Both ports had zero conflicts and the service was running after reboot. CarPlay was disconnected during the capture, so it did not verify a live map, HUD guidance or third-party launcher support.
 
 ## Build a map slot in your launcher
 
@@ -57,9 +84,9 @@ HomeRoute’s [package descriptor](https://github.com/distantsoil/homeroute/blob
 
 ### Size the image independently of the panel
 
-The [1.0.1 receiver](https://github.com/distantsoil/homeroute/blob/86148e790befa5c690ffd130f81bc666e2465ae38376e732454d9bb0c7004f58/native/receiver.c#L345-L362) advertises **832 × 720 pixels** at up to **15 fps**. Its 105 × 92 mm fields describe the virtual display to the phone. They are not layout units. Resizing your view changes the local rendering target, not the map the phone generates. A future client should use the dimensions reported by the negotiated interface.
+The [1.0.6 receiver](https://github.com/distantsoil/homeroute/blob/ffa058d135ae4b7227f762ded3d7b5b0ec17ef0df9f6fbc92dcc949f64ed08c2/native/receiver.c#L378-L400) advertises **832 × 720 pixels** at up to **15 fps**. Its 105 × 92 mm fields describe the virtual display to the phone. They are not layout units. Resizing your view changes the local target, not the phone’s image. A future client should use the negotiated dimensions.
 
-Use the measured inner width and height after padding. Fit the image inside the slot, rather than stretching it or cropping off the position marker. Keep the child within the renderer’s limits. This example uses the 1.0.1 source dimensions and target limits:
+Use the measured inner width and height after padding. Fit the image inside the slot rather than stretching it or cropping off the position marker. This example uses the current source size and the factory bridge’s 1920 × 1080 target limit:
 
 ```text
 scale = min(slotWidth / 832.0, slotHeight / 720.0,
@@ -71,6 +98,12 @@ top    = floor((slotHeight - height) / 2)
 ```
 
 A 480 × 480 slot fits **480 × 415**. A 960 × 450 slot fits **520 × 450**. Fill leftover space with the host background. Skip attachment if either dimension is zero. Send the actual measured child dimensions, not the outer slot size or density-independent units.
+
+### Who chooses the map content?
+
+In **NEMESIS Manager → My Packages → HomeRoute → Settings → Map content**, choose **Map** (default), **Turn card** or **Map + turn card**. The choice requests what the iPhone draws on the secondary display at the next CarPlay connection. Saving it does not reboot the head unit. A launcher should not write this setting or assume a particular result.
+
+The two turn-card options still need vehicle testing. They do not configure cluster or HUD guidance. Check those separately during active navigation. This integration covers CarPlay, not Android Auto.
 
 ## A proposed connection for approved launchers
 
@@ -132,13 +165,15 @@ Keep the `SurfaceTexture` alive while in use. Never draw a local test pattern an
 
 | Scenario | Pass condition |
 |---|---|
-| No HomeRoute, 1.0.1 only, unsupported interface or no phone | Home stays usable. The slot shows the chosen fallback, never a persistent black box. No repeated launch attempts. |
+| No HomeRoute, factory-only 1.0.6, unsupported interface or no phone | Custom Home stays usable. The slot shows fallback, never a persistent black box. No repeated launch attempts. |
 | View first, connection first, rapid resize, zero bounds | At most one valid attachment for the current target. No divide-by-zero, stretched map, or stale frame while waiting. |
 | Attach A, replace with B, then deliver A’s delayed callbacks and detach | Only B can become visible. Old messages cannot evict B. Repeated changes do not accumulate surfaces. |
 | Change page, enter edit mode, recycle a card, switch profile | The old host shows no live map. Previews stay static. Scroll, long press and cancel continue to work. |
 | Wrong caller, revoked grant, new signer, competing launcher | No unauthorized frames. A rejected request cannot displace a valid owner. The old owner stops receiving frames on revocation. |
 | Kill either process, unplug and reconnect, switch default Home | No stale image or crash. A new eligible target recovers. Factory Home returns to normal without reinstalling. |
+| Graphics window allocation fails twice in succession | Keep fallback visible. Do not loop through replacement views. Ignore callbacks from the failed target. |
 | Parked car: wired and wireless CarPlay, music, route start and stop | Test Apple Maps and Google Maps separately. Check framing, tap and audio. Stay on Home for over two minutes, then verify primary CarPlay. |
+| Change Map content, then reconnect | Record the requested mode and what appeared. Check cluster and HUD turns independently against the same setup without the overlay. |
 | Camera, emergency display or valet | The map yields immediately, cannot obscure safety UI and cannot open CarPlay from a blocked tap. Recheck on return. |
 
 ### What to report
