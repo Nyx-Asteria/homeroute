@@ -9,6 +9,7 @@ import subprocess
 import sys
 import zipfile
 import native_patch
+from build_widget import verify_widget
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / '.local/build'
@@ -99,6 +100,44 @@ def build_receivers(clang, lld, arm, receiver, receiver_b):
     (PACKAGE/'files/inputs').write_text('\n'.join(inputs)+'\n',encoding='ascii',newline='\n')
 
 
+def stage_ccnc_variant(destination, certificate, version="1.0.5.1001", apk=None):
+    """Preserve the stock package and gates; omit only the factory Home patch."""
+    import re
+    if not re.fullmatch(r'[0-9a-f]{64}', certificate):
+        raise ValueError('A verified widget certificate is required')
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2,3}(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?', version):
+        raise ValueError('Invalid ccNC test package version')
+    metadata = destination/'NEMESIS.data'
+    text = metadata.read_text(encoding='utf8')
+    text = re.sub(r'(?ms)^\[patch\.1\]\n.*?(?=^\[patch\.2\])', '', text)
+    if 'Launcher_WP3' in text:
+        raise ValueError('Factory Home patch was not removed')
+    for index in (2, 3, 4):
+        text = text.replace(f'[patch.{index}]', f'[patch.{index-1}]')
+    text = text.replace('name=HomeRoute\n', 'name=HomeRoute (ccNC)\n')
+    text = re.sub(r'(?m)^package-version=.*$', f'package-version={version}', text)
+    text = re.sub(r'(?m)^depends=(.*)$', lambda m: m.group(0)+',ccnc.gen5w@>=2.1.2.1001', text)
+    if apk is not None:
+        text = text.replace('[patch.1]', '[app.1]\nkind=apk\npath=files/homeroute-widget.apk\npackage=dev.nyx.homeroute\n\n[patch.1]')
+        shutil.copyfile(apk, destination/'files/homeroute-widget.apk')
+    text = re.sub(r'(?m)^short-desc=.*$', 'short-desc="CarPlay navigation as a ccNC Home widget."', text)
+    text = re.sub(r'(?m)^detailed-desc=.*$', 'detailed-desc="Requires the matching signed HomeRoute widget APK and ccNC live-widget test build. Uses the existing CarPlay map receiver; no stock Launcher patch. By distantsoil; ccNC bridge by Nyx-Asteria."', text)
+    text = re.sub(r'(?m)^changelog=.*$', 'changelog="Experimental ccNC surface transport."', text)
+    metadata.write_text(text, encoding='utf8', newline='\n')
+
+
+def pinned_access_source(source, certificate):
+    import re
+    if not re.fullmatch(r'[0-9a-f]{64}', certificate):
+        raise ValueError('A verified widget certificate is required')
+    source = source.read_text(encoding='utf8')
+    old = 'static final String SIGNER_SHA256 = "";'
+    if source.count(old) != 1:
+        raise ValueError('Missing or ambiguous signing pin placeholder')
+    return source.replace(old, f'static final String SIGNER_SHA256 = "{certificate}";')
+
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stock', type=Path, required=True, help='authorized decoded system directory')
@@ -107,16 +146,21 @@ def main():
     parser.add_argument('--ndk', type=Path, default=ROOT/'.local/toolchain/android-ndk-r21e/toolchains/llvm/prebuilt/windows-x86_64')
     parser.add_argument('--sdk', type=Path, default=os.environ.get('ANDROID_HOME'))
     parser.add_argument('--ffmpeg-archive', type=Path)
+    parser.add_argument('--ccnc-apk', type=Path, help='verified, signed API 19 companion APK; skip stock launcher hooking')
+    parser.add_argument('--ccnc-version', default='1.0.5.1001', help='version for the ccNC variant only')
     parser.add_argument('--bak', type=Path)
     parser.add_argument('--nemesis', type=Path, default=ROOT.parent/'hmg_nemesis')
     args=parser.parse_args()
     receiver=native_patch.receiver_inputs(args.receiver)
     receiver_b=native_patch.receiver_inputs(args.receiver_b, family='b')
     strip_dynamic=args.nemesis.parent.resolve()/'projection.carplay-aa/native/livepatch/strip_gnu_dynamic.py'
-    temp=Path(os.environ['TEMP'])
+    temp=Path(os.environ.get('TEMP', os.environ.get('TMPDIR', '/tmp')))
     bak=args.bak or temp/'bak'
     BUILD.mkdir(parents=True,exist_ok=True)
     stage_package(ROOT/'package', PACKAGE, ROOT)
+    certificate = verify_widget(args.ccnc_apk, args.sdk) if args.ccnc_apk else None
+    if certificate:
+        stage_ccnc_variant(PACKAGE, certificate, args.ccnc_version, args.ccnc_apk)
     clang=args.ndk/'bin/clang.exe'
     lld=args.ndk/'bin/ld.lld.exe'
     arm=['--target=armv7a-linux-androideabi19','-mthumb','-Os','-Wall','-Wextra','-Werror','-fno-stack-protector']
@@ -137,6 +181,11 @@ def main():
         if directory.exists(): shutil.rmtree(directory)
         directory.mkdir()
     sources=sorted((ROOT/'native/java').rglob('*.java'))
+    if certificate:
+        source=ROOT/'native/java/ev/homeroutes/CcncAccess.java'
+        pinned=BUILD/'CcncAccess.java'
+        pinned.write_text(pinned_access_source(source, certificate), encoding='utf8')
+        sources=[pinned if path==source else path for path in sources]
     run('javac','--release','8','-cp',android,'-d',classes,*sources)
     jar=BUILD/'homeroutes.jar'
     run('jar','cf',jar,'-C',classes,'.')
@@ -155,7 +204,7 @@ def main():
     run('javac','--release','8','-cp',deps,'-d',porter,
         *sorted((args.nemesis/'NEMESIS Source/porter/src').rglob('*.java')),ROOT/'tools/Pack.java')
     cp=str(porter)+os.pathsep+deps
-    for app in ('Launcher_WP3','HKMC_DiPO'):
+    for app in (('HKMC_DiPO',) if certificate else ('Launcher_WP3','HKMC_DiPO')):
         stock=BUILD/(app+'-stock'); edited=BUILD/(app+'-patched')
         if stock.exists(): shutil.rmtree(stock)
         run('java','-jar',bak/'baksmali.jar','x','-a','17','-d',args.stock/'framework',
@@ -197,6 +246,7 @@ def main():
     # A long-lived build host can have an obsolete native_patch in sys.modules.
     run(sys.executable,ROOT/'tools/native_patch.py',candidate,args.receiver.resolve(),BUILD,args.receiver_b.resolve())
     candidate.replace(output)
+
     print('Built locally; NOT INSTALLED:',output)
 
 
