@@ -12,6 +12,8 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
 from native_patch import branch, delta, Elf, fingerprint, gate_image, packaged_image, patch, receiver_inputs
 
+FAMILY_B = ROOT / '.local/firmware-crawl/native-replay/september-family-observed-k5-1.0.27'
+
 
 class PatchTests(unittest.TestCase):
     def test_branch_direction_and_limits(self):
@@ -44,8 +46,19 @@ class PatchTests(unittest.TestCase):
         utils = (car / 'libCarPlayUtils.so').read_bytes()
         self.assertEqual(receiver_inputs(car), {'core': core, 'utils': utils})
 
+        second = receiver_inputs(FAMILY_B, 'b')
+        for kind in ('core', 'utils'):
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError):
+                    patch(second[kind], kind, *gate_image(ROOT / '.local/build' / f'{kind}.elf'))
+                with self.assertRaises(ValueError):
+                    patch((car / f'libCarPlay{kind.title()}.so').read_bytes(), kind,
+                          *gate_image(ROOT / '.local/build' / f'{kind}-b.elf'))
+
         unknown = b'unrecognized receiver library'
         for case, left, right in (
+            ('mixed A/B', core, second['utils']),
+            ('mixed B/A', second['core'], utils),
             ('unknown pair', unknown, unknown),
             ('unknown core', unknown, utils),
             ('unknown utils', core, unknown),
@@ -58,8 +71,9 @@ class PatchTests(unittest.TestCase):
                     (directory / 'libCarPlayCore.so').write_bytes(left)
                 if right is not None:
                     (directory / 'libCarPlayUtils.so').write_bytes(right)
-                with self.assertRaises(ValueError):
-                    receiver_inputs(directory)
+                for family in ('a', 'b'):
+                    with self.assertRaises(ValueError):
+                        receiver_inputs(directory, family)
 
     def test_unreviewed_inputs_are_refused_before_gate_mutation(self):
         for kind, name in [('core', 'libCarPlayCore.so'), ('utils', 'libCarPlayUtils.so')]:
@@ -100,13 +114,23 @@ class PatchTests(unittest.TestCase):
         utils_delta = delta(utils, revised)
         utils_row = f'utils|{fingerprint(utils)}|{fingerprint(revised)}\n'
 
+        second_rows = ''
+        second_payloads = {}
+        for kind, original in receiver_inputs(FAMILY_B, 'b').items():
+            gate = ROOT / '.local/build' / f'{kind}-b.elf'
+            image = patch(original, kind, *gate_image(gate))
+            second_payloads[f'files/{kind}-b.delta'] = delta(original, image)
+            second_rows += f'{kind}-b|{fingerprint(original)}|{fingerprint(image)}\n'
+
         def core_row(image):
             return f'core|{source_id}|{fingerprint(image)}\n'
 
-        def package(rows, payload=encoded):
+        def package(rows, payload=encoded, extra=second_rows):
             buffer = BytesIO()
             with ZipFile(buffer, 'w') as archive:
-                archive.writestr('files/inputs', rows)
+                archive.writestr('files/inputs', rows + extra)
+                for name, data in second_payloads.items():
+                    archive.writestr(name, data)
                 archive.writestr('files/core.delta', payload)
                 archive.writestr('files/utils.delta', utils_delta)
             return ZipFile(buffer)
@@ -116,6 +140,11 @@ class PatchTests(unittest.TestCase):
         with package(manifest) as archive:
             self.assertEqual(packaged_image(archive, 'core', source, gate_elf), complete)
             self.assertEqual(packaged_image(archive, 'utils', utils, utils_gate), revised)
+
+        with package(manifest, extra='') as archive, self.assertRaises(ValueError):
+            packaged_image(archive, 'core', source, gate_elf)
+        with package(manifest, extra=second_rows * 2) as archive, self.assertRaises(ValueError):
+            packaged_image(archive, 'core', source, gate_elf)
 
         for case, rows in (
             ('missing utils', core),

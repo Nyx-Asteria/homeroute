@@ -3,9 +3,7 @@ import configparser
 from functools import cache
 from pathlib import Path
 import struct
-import subprocess
 import sys
-import tempfile
 import unittest
 import zipfile
 
@@ -21,7 +19,7 @@ try:
     )
 except ImportError as error:
     raise RuntimeError('Unicorn is required; use the test-only .local/testdeps environment') from error
-from native_patch import Elf, gate_image, packaged_image, patch, receiver_inputs, replay_family_b_display
+from native_patch import Elf, gate_image, packaged_image, receiver_inputs
 
 REGS = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
         UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
@@ -32,25 +30,31 @@ OBJECT = 0x71000100
 RETURN = 0x72000000
 HANDLER = RETURN + 0x100
 FAMILY_B = ROOT / '.local/firmware-crawl/native-replay/september-family-observed-k5-1.0.27'
-NDK_BIN = ROOT / '.local/toolchain/android-ndk-r21e/toolchains/llvm/prebuilt/windows-x86_64/bin'
 
 
 @cache
-def family_b_display(*, core=False):
-    path = FAMILY_B / ('libCarPlayCore.so' if core else 'libCarPlayUtils.so')
-    if not path.is_file():
-        raise unittest.SkipTest('Provide the authorized Family B replay fixture')
-    source = path.read_bytes()
-    with tempfile.TemporaryDirectory() as directory:
-        obj = Path(directory) / 'display.o'
-        elf = obj.with_suffix('.elf')
-        subprocess.run([NDK_BIN / 'clang.exe', '--target=armv7a-linux-androideabi19', '-mthumb',
-                        '-DFAMILY_B_DISPLAY', *(['-DCORE'] if core else []), '-c', ROOT / 'native/gates.S', '-o', obj],
-                       check=True, timeout=30)
-        subprocess.run([NDK_BIN / 'ld.lld.exe', '-static', '--no-dynamic-linker', '-e', 'info_gate' if core else 'bridge_gate',
-                        '-T', ROOT / '.local/build/gates.ld', '-o', elf, obj], check=True, timeout=30)
-        gate, symbols = gate_image(elf)
-    return source, replay_family_b_display(source, gate, symbols), symbols
+def receiver_images(family):
+    metadata = configparser.ConfigParser(interpolation=None)
+    metadata.read(ROOT / 'package/NEMESIS.data', encoding='utf-8')
+    identity = metadata['nemesis']
+    package = ROOT / 'dist' / f'{identity["id"]}-{identity["package-version"]}.zip'
+    sources = receiver_inputs(FAMILY_B if family == 'b' else ROOT / '.local/car', family=family)
+    suffix = '-b' if family == 'b' else ''
+    images = {}
+    with zipfile.ZipFile(package) as archive:
+        for kind, original in sources.items():
+            gate_elf = ROOT / '.local/build' / f'{kind}{suffix}.elf'
+            revised = packaged_image(archive, kind, original, gate_elf)
+            _, symbols = gate_image(gate_elf)
+            elf = Elf(revised)
+            segment = [p for p in elf.ph if p[0] == 1][-1]
+            code = segment[2] + elf.phnum * 32
+            table_address = code + symbols['gate_table']
+            offsets = struct.unpack_from('<11I' if kind == 'core' else '<7I',
+                                         revised, elf.offset(table_address))
+            table = [(table_address + offset) & 0xffffffff for offset in offsets]
+            images[kind] = original, revised, table
+    return images
 
 
 class Machine:
@@ -127,31 +131,8 @@ class Machine:
 class GateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.images = {}
-        metadata = configparser.ConfigParser(interpolation=None)
-        metadata.read(ROOT / 'package/NEMESIS.data', encoding='utf-8')
-        identity = metadata['nemesis']
-        package = ROOT / 'dist' / f'{identity["id"]}-{identity["package-version"]}.zip'
-        inputs = {kind: (ROOT / '.local/car' / f'libCarPlay{kind.title()}.so',
-                         ROOT / '.local/build' / f'{kind}.elf') for kind in ('core', 'utils')}
-        required = [package, *inputs['core'], *inputs['utils']]
-        missing = [str(path) for path in required if not path.is_file()]
-        if missing:
-            raise RuntimeError('Build the install ZIP and gate ELFs and provide authorized local firmware first; missing: '
-                               + ', '.join(missing))
-        with zipfile.ZipFile(package) as archive:
-            for kind, (library, gate_elf) in inputs.items():
-                original = library.read_bytes()
-                revised = packaged_image(archive, kind, original, gate_elf)
-                _, symbols = gate_image(gate_elf)
-                elf = Elf(revised)
-                segment = [p for p in elf.ph if p[0] == 1][-1]
-                code = segment[2] + elf.phnum * 32
-                table_address = code + symbols['gate_table']
-                offsets = struct.unpack_from('<11I' if kind == 'core' else '<7I',
-                                             revised, elf.offset(table_address))
-                table = [(table_address + offset) & 0xffffffff for offset in offsets]
-                cls.images[kind] = original, revised, table
+        cls.images = receiver_images('a')
+        cls.images_b = receiver_images('b')
 
     def machine(self, kind, original=False):
         return Machine(self.images[kind][0 if original else 1])
@@ -176,7 +157,7 @@ class GateTests(unittest.TestCase):
         self._primary_video(*self.images['utils'][:2], 0x41dc, 0x42a0, 0x3c54, 0x4144)
 
     def test_family_b_primary_video_matches_stock(self):
-        original, revised, _ = family_b_display()
+        original, revised, _ = self.images_b['utils']
         self._primary_dimensions(revised, 0x13e30)
         self._primary_video(original, revised, 0x14904, 0x149c8, 0x1437c, 0x1486c)
 
@@ -212,73 +193,53 @@ class GateTests(unittest.TestCase):
         self.assertEqual(m.get(0), 0)
         self.assertEqual(m.calls, [])
 
-    def test_display_bridge_with_matching_missing_or_unpatched_utils(self):
+    def test_stream_bridge_with_matching_missing_or_unpatched_utils(self):
+        self._stream_bridge(self.images, self.images_b, 0x11718, 0x3709, 0x13e31, 0x33fc, b'ehr_dispatch\0')
+        self._stream_bridge(self.images_b, self.images, 0x117a0, 0x13e31, 0x3709, 0x139c4, b'ehr_dispatch_b\0')
+
+    def _stream_bridge(self, pair, other, site, setter, other_setter, resolver, symbol):
         base = 0x10000000
-        table = self.images['core'][2]
-        for case in ('matched', 'missing handler', 'stock', 'Family B', 'stock Family B'):
-            with self.subTest(case=case):
-                m = self.machine('core')
-                other = case.endswith('Family B')
-                images = family_b_display() if other else self.images['utils']
-                m.map_image(images[0 if case.startswith('stock') else 1], base)
+        table = pair['core'][2]
+        for case in ('matched', 'declined', 'missing handler', 'stock', 'mixed', 'stock mixed'):
+            with self.subTest(site=hex(site), case=case):
+                m = Machine(pair['core'][1])
+                mixed = case.endswith('mixed')
+                utils = (other if mixed else pair)['utils']
+                m.map_image(utils[0 if case.startswith('stock') else 1], base)
+                m.set(10, 111)
                 stack = bytes(m.uc.mem_read(STACK, 256))
                 before = m.registers()
 
                 def resolve_plt(cpu):
-                    cpu.uc.reg_write(UC_ARM_REG_PC, base + (0x13e31 if other else 0x3709))
+                    cpu.uc.reg_write(UC_ARM_REG_PC, base + (other_setter if mixed else setter))
 
                 def lookup(cpu):
-                    self.assertEqual(bytes(cpu.uc.mem_read(cpu.get(1), 13)), b'ehr_dispatch\0')
-                    cpu.external_return(HANDLER | 1 if case == 'matched' else 0)
+                    self.assertEqual(bytes(cpu.uc.mem_read(cpu.get(1), len(symbol))), symbol)
+                    cpu.external_return(0 if case == 'missing handler' else HANDLER | 1)
 
                 def handler(cpu):
                     self.assertEqual(cpu.registers()[:2], [1, 3])
                     self.assertEqual(cpu.words(cpu.get(2), 4),
                                      (before[11], before[7], m.words(STACK + 0x58, 1)[0], before[10]))
-                    cpu.external_return(1)
+                    cpu.external_return(int(case == 'matched'))
 
-                target = m.run(0x11718, {table[5] & ~1, table[6] & ~1},
-                               {table[2]: resolve_plt, base + 0x33fc: lookup, HANDLER: handler})
-                self.assertEqual(target, table[6 if case == 'matched' else 5] & ~1)
+                target = m.run(site, {site + 4, site + 12},
+                               {table[2]: resolve_plt, base + resolver: lookup, HANDLER: handler})
+                self.assertEqual(target, site + (12 if case == 'matched' else 4))
                 self.assertEqual(m.calls, [table[2]] +
-                                 ([base + 0x33fc] if case in ('matched', 'missing handler') else []) +
-                                 ([HANDLER] if case == 'matched' else []))
+                                 ([base + resolver] if case in ('matched', 'declined', 'missing handler') else []) +
+                                 ([HANDLER] if case in ('matched', 'declined') else []))
                 before[0] = 1 if case == 'matched' else table[3]
                 self.assertEqual(m.registers(), before)
                 self.assertEqual(m.uc.mem_read(STACK, 256), stack)
 
-    def test_replay_cannot_be_used_as_an_install_pair(self):
-        source, _, symbols = family_b_display()
-        with self.assertRaises(ValueError):
-            receiver_inputs(FAMILY_B)
-        with self.assertRaisesRegex(ValueError, 'exact reviewed'):
-            patch(source, 'utils', bytearray(), symbols)
-        with self.assertRaisesRegex(ValueError, 'cannot be packaged'):
-            patch(self.images['utils'][0], 'utils', bytearray(), symbols)
-        with self.assertRaisesRegex(ValueError, 'gate required'):
-            replay_family_b_display(source, *gate_image(ROOT / '.local/build/utils.elf'))
-        with self.assertRaisesRegex(ValueError, 'reviewed Family B'):
-            replay_family_b_display(source[:-1], bytearray(), symbols)
-
-    def test_family_b_control_replay_excludes_stream_setup_and_rejects_mixed_inputs(self):
-        source, revised, symbols = family_b_display(core=True)
-        self.assertEqual(source[0x117a0:0x117ac], revised[0x117a0:0x117ac])
-        with self.assertRaisesRegex(ValueError, 'exact reviewed'):
-            patch(source, 'core', bytearray(), symbols)
-        with self.assertRaisesRegex(ValueError, 'cannot be packaged'):
-            patch(self.images['core'][0], 'core', bytearray(), symbols)
-        with self.assertRaisesRegex(ValueError, 'matching gate'):
-            replay_family_b_display(source, bytearray(), family_b_display()[2])
-        with self.assertRaisesRegex(ValueError, 'matching gate'):
-            replay_family_b_display(family_b_display()[0], bytearray(), symbols)
-
     def test_family_b_control_falls_back_with_missing_or_mismatched_display(self):
         base = 0x10000000
         for name, image, setter in [('A', self.images['utils'][1], 0x3709),
-                                    ('stock B', family_b_display()[0], 0x13e31),
-                                    ('no handler', family_b_display()[1], 0x13e31)]:
+                                    ('stock B', self.images_b['utils'][0], 0x13e31),
+                                    ('no handler', self.images_b['utils'][1], 0x13e31)]:
             with self.subTest(name=name):
-                m = Machine(family_b_display(core=True)[1])
+                m = Machine(self.images_b['core'][1])
                 m.map_image(image, base)
                 def resolve(cpu):
                     cpu.uc.reg_write(UC_ARM_REG_PC, base + setter)
@@ -296,14 +257,14 @@ class GateTests(unittest.TestCase):
         self._secondary_dispatch(self.images['utils'][1], 0x33fc, 0x41dc, 0x42a0, 0x3c54)
 
     def test_family_b_secondary_dispatch_and_missing_symbols(self):
-        image = family_b_display()[1]
+        image = self.images_b['utils'][1]
         self._secondary_dispatch(image, 0x139c4, 0x14904, 0x149c8, 0x1437c)
         m = Machine(image)
         m.set(0, STACK)
         m.set(1, 0xb101)
         m.set(2, OBJECT)
         def lookup(cpu):
-            self.assertEqual(bytes(cpu.uc.mem_read(cpu.get(1), 13)), b'ehr_dispatch\0')
+            self.assertEqual(bytes(cpu.uc.mem_read(cpu.get(1), 15)), b'ehr_dispatch_b\0')
             cpu.external_return(HANDLER | 1)
         m.run(0x13e30, {HANDLER}, {0x139c4: lookup})
         self.assertEqual(m.registers()[:3], [1, 1, OBJECT])
@@ -383,20 +344,24 @@ class GateTests(unittest.TestCase):
         self.assertEqual(m.calls, [table[2] & ~1])
 
     def test_core_stream_handled_and_unhandled_resume(self):
-        table = self.images['core'][2]
+        self._stream_resume(self.images, 0x11718, 0xa103)
+        self._stream_resume(self.images_b, 0x117a0, 0xb103)
+
+    def _stream_resume(self, pair, site, operation):
+        table = pair['core'][2]
         for handled in (0, 1, 0x7351):
-            with self.subTest(handled=handled):
-                m = self.machine('core')
+            with self.subTest(site=hex(site), handled=handled):
+                m = Machine(pair['core'][1])
                 m.put(STACK + 0x58, 0x50607080)
                 before = m.registers()
                 stack = bytes(m.uc.mem_read(STACK, 256))
                 def bridge(cpu):
-                    self.assertEqual(cpu.registers()[:2], [cpu.get(13), 0xa103])
+                    self.assertEqual(cpu.registers()[:2], [cpu.get(13), operation])
                     self.assertEqual(cpu.words(cpu.get(2), 4),
                                      (before[11], before[7], 0x50607080, before[10]))
                     self.assertEqual(cpu.get(13) % 8, 0)
                     cpu.external_return(handled)
-                destination = m.run(0x11718, {table[5] & ~1, table[6] & ~1},
+                destination = m.run(site, {table[5] & ~1, table[6] & ~1},
                                     {table[2] & ~1: bridge})
                 self.assertEqual(destination, table[6 if handled else 5] & ~1)
                 before[0] = handled if handled else table[3]

@@ -9,22 +9,27 @@ import zipfile
 
 LIBRARIES = {'core': 'libCarPlayCore.so', 'utils': 'libCarPlayUtils.so'}
 
-# Reviewed May 2026 US EV6 inputs with the inspected CarPlay/AA 1.0.27 patches.
-# Keep this allowlist independent of the generated package input manifest.
+# Effective CarPlay/AA 1.0.27 files, not the unpatched factory libraries.
 SUPPORTED_INPUTS = {
-    'core': '1132fd7348ffe3d32352b1f4f91e3e80ebe3c9773efb7f4e77d2ca03ae030755',
-    'utils': '6a033458fbba03471a32d3e55800f9da2cbf198cbfd42bb6af17cb0add8f13a5',
+    'a': {
+        'core': '1132fd7348ffe3d32352b1f4f91e3e80ebe3c9773efb7f4e77d2ca03ae030755',
+        'utils': '6a033458fbba03471a32d3e55800f9da2cbf198cbfd42bb6af17cb0add8f13a5',
+    },
+    'b': {
+        'core': 'cf830c64e41af69430873a9f981782da55c8e65e40e7045b7af6ce77da5bbcc3',
+        'utils': 'a06339351dcd9362d04e90ac1ec249bb57e907e410704dc97d7e4e83a1f5baa8',
+    },
 }
 
 
-def receiver_inputs(directory: Path) -> dict[str, bytes]:
+def receiver_inputs(directory: Path, family: str = 'a') -> dict[str, bytes]:
     """Admit the effective core and utils as one reviewed pair."""
     try:
         inputs = {kind: (directory/name).read_bytes() for kind, name in LIBRARIES.items()}
     except OSError as exc:
         raise ValueError('Missing or unreadable receiver pair: core and utils required') from exc
     digests = {kind: hashlib.sha256(data).hexdigest() for kind, data in inputs.items()}
-    if digests != SUPPORTED_INPUTS:
+    if digests != SUPPORTED_INPUTS.get(family):
         raise ValueError('Unsupported receiver pair: exact reviewed core and utils required')
     return inputs
 
@@ -124,42 +129,29 @@ def _display_layout(elf, resolver):
     return table, sites
 
 
-def replay_family_b_display(source: bytes, gate: bytearray, symbols: dict[str,int]) -> bytes:
-    """Replay display controls and rendering only; leave stream handling entirely stock."""
-    if 'family_b_display' not in symbols or 'stream_gate' in symbols:
-        raise ValueError('Family B display gate required')
-    digest = hashlib.sha256(source).hexdigest()
-    if digest == 'cf830c64e41af69430873a9f981782da55c8e65e40e7045b7af6ce77da5bbcc3' and 'info_gate' in symbols:
-        elf = Elf(source)
-        elf.expect(0x9c20, bytes.fromhex('fff7ecfa079b0546002b45d1d9f80400'))
-        elf.expect(0x124b8, bytes.fromhex('dff8f0077844'))
-        elf.expect(0xd97a, bytes.fromhex('00f5b6500679'))
-        elf.expect(0xf766, bytes.fromhex('acf1640e'))
-        elf.expect(0xf802, bytes.fromhex('28464946fdf7d3fb'))
-        # Slots 5 and 6 are unused: no stream gate is linked for this family.
-        table = [0x91fd, 0x9c25, 0x67e0, 0x200c8, 0x124bf, 0, 0, 0xd981, 0xf787, 0xf76b, 0xf807]
-        sites = [(0x9c20,'info_gate',4), (0x124b8,'setup_gate',6), (0xd97a,'idle_gate',6),
-                 (0xf766,'teardown_gate',4), (0xf802,'teardown_session_gate',4)]
-        return _install_gates(elf, gate, symbols, table, sites)
-    if digest == 'a06339351dcd9362d04e90ac1ec249bb57e907e410704dc97d7e4e83a1f5baa8' and 'bridge_gate' in symbols:
-        elf = Elf(source)
-        elf.expect(0x139c4, bytes.fromhex('00c68fe25fca8ce244f5bce5'))
-        return _install_gates(elf, gate, symbols, *_display_layout(elf, 0x139c4))
-    raise ValueError('Expected the reviewed Family B display library and matching gate')
-
-
 def patch(source: bytes, kind: str, gate: bytearray, symbols: dict[str,int]) -> bytes:
-    if kind not in SUPPORTED_INPUTS:
+    if kind not in LIBRARIES:
         raise ValueError('Unknown patch kind')
-    if hashlib.sha256(source).hexdigest() != SUPPORTED_INPUTS[kind]:
+    second = 'family_b' in symbols
+    if hashlib.sha256(source).hexdigest() != SUPPORTED_INPUTS['b' if second else 'a'][kind]:
         raise ValueError(f'Unsupported {kind} input: exact reviewed library required')
-    if 'family_b_display' in symbols:
-        raise ValueError('Offline display gate cannot be packaged')
+    if ('stream_gate' if kind == 'core' else 'bridge_gate') not in symbols:
+        raise ValueError('Incomplete or mismatched receiver gate')
     elf = Elf(source)
     if kind == 'core':
         loads = [p for p in elf.ph if p[0] == 1]
-        if elf.symbol('AirPlayReceiverSessionSetup') & ~1 != 0x10ed0:
+        if second:
+            setup_api, create_api = 0x10f59, 0x1459d
+            setup, stream, idle = 0x124b8, 0x117a0, 0xd97a
+            teardown, teardown_session, handled = 0xf766, 0xf802, 0xf787
+        else:
+            setup_api, create_api = 0x10ed1, 0x14515
+            setup, stream, idle = 0x12430, 0x11718, 0xd8fa
+            teardown, teardown_session, handled = 0xf6be, 0xf75a, 0xf6df
+        if (elf.symbol('AirPlayReceiverSessionSetup') != setup_api or
+                elf.symbol('AirPlayReceiverSessionScreen_Create') != create_api):
             raise ValueError('Unsupported receiver ABI')
+        elf.expect(0xd960 if second else 0xd8e0, bytes.fromhex('2de9f04fd0f8ec33'))
         candidates = [i for i in range(0, loads[0][4]-16, 2)
                       if source[i+4:i+16] == bytes.fromhex('079b0546002b45d1d9f80400')]
         if len(candidates) != 1:
@@ -174,23 +166,26 @@ def patch(source: bytes, kind: str, gate: bytearray, symbols: dict[str,int]) -> 
         if sign: displacement-=1<<25
         if info+4+displacement != elf.symbol('AirPlayCopyServerInfo') & ~1:
             raise ValueError('Info call already intercepted')
-        setup, stream = 0x12430, 0x11718
-        idle, teardown, teardown_session = 0xd8fa, 0xf6be, 0xf75a
         elf.expect(setup, bytes.fromhex('dff8f0077844'))
         elf.expect(stream+2, bytes.fromhex('78440668322e'))
         elf.expect(idle, bytes.fromhex('00f5b6500679'))
         elf.expect(teardown, bytes.fromhex('acf1640e'))
-        elf.expect(teardown_session, bytes.fromhex('28464946fdf7e7fb'))
+        elf.expect(teardown_session, bytes.fromhex('28464946fdf7d3fb' if second else '28464946fdf7e7fb'))
         # Literal references are resolved from the input, never from another module's ASLR address.
         literal = ((stream+4)&~3) + (struct.unpack_from('<H', source, stream)[0]&255)*4
         category = (struct.unpack_from('<i', source, literal)[0]+stream+6)&0xffffffff
+        setup_literal = ((setup+4)&~3) + (struct.unpack_from('<H', source, setup+2)[0]&0xfff)
+        if (struct.unpack_from('<i', source, setup_literal)[0]+setup+8)&0xffffffff != category:
+            raise ValueError('Setup and stream require different literals')
         table = [elf.symbol('AirPlayCopyServerInfo'),info+5,0x67e0,category,
-                 setup+7,stream+5,stream+13,idle+7,0xf6df,teardown+5,teardown_session+5]
+                 setup+7,stream+5,stream+13,idle+7,handled,teardown+5,teardown_session+5]
         sites = [(info,'info_gate',4),(setup,'setup_gate',6),(stream,'stream_gate',4),
                  (idle,'idle_gate',6),(teardown,'teardown_gate',4),
                  (teardown_session,'teardown_session_gate',4)]
     else:
-        table, sites = _display_layout(elf, 0x33fc)
+        if second:
+            elf.expect(0x139c4, bytes.fromhex('00c68fe25fca8ce244f5bce5'))
+        table, sites = _display_layout(elf, 0x139c4 if second else 0x33fc)
     return _install_gates(elf, gate, symbols, table, sites)
 
 
@@ -280,23 +275,25 @@ def packaged_image(archive: zipfile.ZipFile, kind: str, source: bytes, gate_elf:
     except (FileNotFoundError, KeyError, IndexError, struct.error) as exc:
         raise ValueError(f'Missing or invalid {kind} gate: {exc}') from exc
 
-    data = _member(archive, f'files/{kind}.delta', 20 + 1024*8 + len(expected))
+    second = 'family_b' in symbols
+    name = kind + ('-b' if second else '')
+    data = _member(archive, f'files/{name}.delta', 20 + 1024*8 + len(expected))
     image = _apply_delta(memoryview(data), source, len(expected))
     if kind == 'core':
         # These inputs map code at its file offset. Check independently of patch()'s site list.
         code = len(image) - len(gate)
-        for site, name in ((0xd8fa, 'idle_gate'), (0xf6be, 'teardown_gate'),
-                           (0xf75a, 'teardown_session_gate')):
-            target = symbols.get(name, -1)
+        sites = (0x117a0, 0xd97a, 0xf766, 0xf802) if second else (0x11718, 0xd8fa, 0xf6be, 0xf75a)
+        for site, hook in zip(sites, ('stream_gate', 'idle_gate', 'teardown_gate', 'teardown_session_gate')):
+            target = symbols.get(hook, -1)
             if not 0 <= target < len(gate) or image[site:site+4] != branch(site, code + target):
-                raise ValueError(f'Expected branch at {site:#x} to {name}')
+                raise ValueError(f'Expected branch at {site:#x} to {hook}')
     if image != expected:
         raise ValueError(f'Packaged {kind} differs from the current patch')
-    rows = _member(archive, 'files/inputs', 256).splitlines(keepends=True)
-    identity = f'{kind}|{fingerprint(source)}|{fingerprint(image)}\n'.encode('ascii')
+    rows = _member(archive, 'files/inputs', 320).splitlines(keepends=True)
+    identity = f'{name}|{fingerprint(source)}|{fingerprint(image)}\n'.encode('ascii')
     names = {row.partition(b'|')[0] for row in rows}
-    if (len(names) != len(rows) or names != {b'core', b'utils'} or identity not in rows
-            or any(not re.fullmatch(rb'[a-z]+\|[0-9a-f]{32}\|[0-9a-f]{32}\n', row) for row in rows)):
+    if (len(names) != len(rows) or names != {b'core', b'utils', b'core-b', b'utils-b'} or identity not in rows
+            or any(not re.fullmatch(rb'[a-z]+(?:-b)?\|[0-9a-f]{32}\|[0-9a-f]{32}\n', row) for row in rows)):
         raise ValueError(f'Invalid files/inputs identity for {kind}')
     return image
 
@@ -304,8 +301,8 @@ def packaged_image(archive: zipfile.ZipFile, kind: str, source: bytes, gate_elf:
 if __name__ == '__main__':
     import sys
 
-    package, receiver, build = map(Path, sys.argv[1:])
-    inputs = receiver_inputs(receiver)
+    package, receiver, build, receiver_b = map(Path, sys.argv[1:])
     with zipfile.ZipFile(package) as archive:
-        for kind, source in inputs.items():
-            packaged_image(archive, kind, source, build/f'{kind}.elf')
+        for family, directory, suffix in (('a', receiver, ''), ('b', receiver_b, '-b')):
+            for kind, source in receiver_inputs(directory, family).items():
+                packaged_image(archive, kind, source, build/f'{kind}{suffix}.elf')

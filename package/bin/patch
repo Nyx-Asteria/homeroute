@@ -4,26 +4,57 @@ kind=$1
 source=$2
 target=$3
 case "$kind" in core|utils) ;; *) print -r -- "HomeRoute: unknown patch"; exit 1 ;; esac
-before=
-after=
-while IFS='|' read -r name old new; do
-    if [ "$name" = "$kind" ]; then before=$old; after=$new; break; fi
-done < ./files/inputs
-[ -n "$before" ] && [ -n "$after" ] || exit 1
-hash=$(md5 "$source") || exit 1
-matched=
-for word in $hash; do
-    [ "$word" = "$after" ] && exit 10
-    [ "$word" = "$before" ] && matched=1
-done
-if [ "$matched" != 1 ]; then
+
+valid_hash() {
+    case "$1" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#1}" -eq 32 ]
+}
+
+# Only the digest field counts, even when a filename contains a known hash.
+fingerprint() {
+    line=$(md5 "$1") || return 1
+    case "$line" in
+        "MD5 ($1) = "*) hash=${line#"MD5 ($1) = "} ;;
+        *"  $1") hash=${line%"  $1"} ;;
+        *" $1") hash=${line%" $1"} ;;
+        *) hash=$line ;;
+    esac
+    valid_hash "$hash"
+}
+
+fingerprint "$source" || exit 1
+selected=
+seen=' '
+rows=0
+while IFS= read -r row; do
+    name=${row%%|*}
+    case "$name" in core|utils|core-b|utils-b) ;; *) exit 1 ;; esac
+    pair=${row#*|}
+    old=${pair%%|*}
+    new=${pair#*|}
+    valid_hash "$old" && valid_hash "$new" || exit 1
+    # Check the entire manifest before applying a delta or returning unchanged.
+    for field in "$name" "$old" "$new"; do
+        case "$seen" in *" $field "*) exit 1 ;; esac
+        seen="$seen$field "
+    done
+    rows=$((rows+1))
+    case "$name" in
+        "$kind"|"$kind-b")
+            if [ "$hash" = "$old" ]; then selected=$name; after=$new
+            elif [ "$hash" = "$new" ]; then selected=unchanged
+            fi ;;
+    esac
+    row=
+done < ./files/inputs || exit 1
+[ -z "$row" ] && [ "$rows" -eq 4 ] || exit 1
+[ "$selected" = unchanged ] && exit 10
+if [ -z "$selected" ]; then
     print -r -- "HomeRoute: unsupported CarPlay receiver ($kind); install refused. Report the full head-unit Software Version and CarPlay/AA package version."
     exit 1
 fi
-./bin/apply "./files/$kind.delta" "$source" "$target" || exit 1
-if hash=$(md5 "$target"); then
-    for word in $hash; do [ "$word" = "$after" ] && exit 0; done
-fi
+./bin/apply "./files/$selected.delta" "$source" "$target" || exit 1
+if fingerprint "$target" && [ "$hash" = "$after" ]; then exit 0; fi
 rm -f "$target"
 print -r -- "HomeRoute: output validation failed"
 exit 1

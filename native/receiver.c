@@ -33,7 +33,7 @@ CFS(kClusterURL,"maps:/car/instrumentcluster");
 CFS(kConnection,"streamConnectionID"); CFS(kPort,"dataPort"); CFS(kStreams,"streams");
 
 static void *core, *coreutils;
-static uintptr_t core_base;
+static int family_b;
 static JavaVM *vm;
 static jclass bridge;
 static jmethodID frame_method, started_method, stopped_method;
@@ -413,9 +413,9 @@ static void setup_features(CF request,CF reply) {
     LOG("Phone secondary-screen feature accepted");
 }
 
-/* The private bridge uses an invalid CF object (1); every real object retains stock behavior. */
-EXPORT int ehr_dispatch(void *marker,unsigned operation,void **arguments) {
-    if(marker!=(void*)1 || !atomic_load(&enabled)) return 0;
+/* Only a matching Core/Utils handshake can supply the private marker. */
+static int dispatch(int expected_b,void *marker,unsigned operation,void **arguments) {
+    if(marker!=(void*)1 || !atomic_load(&enabled) || family_b!=expected_b) return 0;
     if(operation==1) { info(arguments); return 0; }
     if(operation==2) { setup_features(arguments[0],arguments[1]); return 0; }
     if(operation==3) return setup_stream(arguments[0],arguments[1],arguments[2],(int)(uintptr_t)arguments[3]);
@@ -437,8 +437,14 @@ EXPORT int ehr_dispatch(void *marker,unsigned operation,void **arguments) {
     return 0;
 }
 
-/* Fingerprinted May 2026 US EV6 ARM32 CarPlayCore (CarPlay/AA 1.0.27):
- * the 0x2f8-byte session screen holds the callback ScreenStream until Stop returns. */
+EXPORT int ehr_dispatch(void *marker,unsigned operation,void **arguments) {
+    return dispatch(0,marker,operation,arguments);
+}
+EXPORT int ehr_dispatch_b(void *marker,unsigned operation,void **arguments) {
+    return dispatch(1,marker,operation,arguments);
+}
+
+/* The session screen holds the callback ScreenStream until Stop returns. */
 static int owns_screen(const struct stream *s,void *screen) {
     if (!s || !s->screen || !screen) return 0;
     void *inner;
@@ -540,14 +546,29 @@ EXPORT JNIEXPORT jboolean JNICALL Java_ev_homeroutes_Bridge_initialize(JNIEnv *e
     LOAD_FROM(coreutils,array_callbacks,"kCFLArrayCallBacksCFLTypes");
     LOAD_FROM(coreutils,key_callbacks,"kCFLDictionaryKeyCallBacksCFLTypes");
     LOAD_FROM(coreutils,value_callbacks,"kCFLDictionaryValueCallBacksCFLTypes");
+    void *setup;
+    LOAD_FROM(core,setup,"AirPlayReceiverSessionSetup");
 #undef LOAD
 #undef LOAD_FROM
     Dl_info identity;
     if(!dladdr((void*)AirPlayReceiverSessionScreen_Create,&identity)) { LOG("Cannot locate receiver base"); __system_property_set("sys.ehr.status","core-base-failed"); return JNI_FALSE; }
-    core_base=(uintptr_t)identity.dli_fbase;
-    /* Exact-build guards in the package patcher cover these private stock entry points. */
-    derive=(void*)(core_base+0xf015);
-    idle_update=(void*)(core_base+0xd8e1);
+    /* Check the loaded Core as well as the build-time fingerprint. Both
+     * profiles use the original receiver's authenticated session APIs. */
+    uintptr_t base=(uintptr_t)identity.dli_fbase;
+    uintptr_t create=(uintptr_t)AirPlayReceiverSessionScreen_Create-base;
+    if (create==0x14515 && (uintptr_t)setup-base==0x10ed1) {
+        family_b=0;
+        derive=(void*)(base+0xf015);
+        idle_update=(void*)(base+0xd8e1);
+    } else if (create==0x1459d && (uintptr_t)setup-base==0x10f59) {
+        family_b=1;
+        derive=(void*)(base+0xf095);
+        idle_update=(void*)(base+0xd961);
+    } else {
+        LOG("Unsupported receiver profile");
+        __system_property_set("sys.ehr.status","unsupported-receiver-profile");
+        return JNI_FALSE;
+    }
     __system_property_set("sys.ehr.status","jni:vm");
     if((*e)->GetJavaVM(e,&vm)!=JNI_OK) { LOG("Cannot obtain receiver Java VM"); return JNI_FALSE; }
     __system_property_set("sys.ehr.status","jni:frame");

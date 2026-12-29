@@ -3,6 +3,10 @@ Copyright 2026 distantsoil
 
 HomeRoute was created by distantsoil (https://github.com/distantsoil).
 
+Second receiver layout based on Nyx-Asteria's K5 compatibility work
+(https://github.com/Nyx-Asteria/homeroute, 7010e67), adapted for the
+HomeRoute 1.0.4 display handshake and session lifecycle.
+
 FFmpeg and LLVM components are distributed under their own terms. See the
 component notices in native/codec in the source tree or files/codec-notices
 in the NEMESIS package.

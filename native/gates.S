@@ -29,9 +29,9 @@
 
 /* A missing or older Utils sees an ordinary writable width/height destination.
  * Its width store signals that nobody handled us. */
-#ifdef FAMILY_B_DISPLAY
-.global family_b_display
-family_b_display:
+#ifdef FAMILY_B
+.global family_b
+family_b:
 .equ DISPLAY_ABI, 0xb1
 #else
 .equ DISPLAY_ABI, 0xa1
@@ -84,7 +84,6 @@ setup_gate:
     target r0,3
     resume 4
 
-#ifndef FAMILY_B_DISPLAY
 .global stream_gate
 .thumb_func
 stream_gate:
@@ -104,7 +103,6 @@ stream_gate:
     target r0,3
     resume 5
 1:  resume 6
-#endif
 
 .global idle_gate
 .thumb_func
@@ -251,7 +249,12 @@ resolve_video:
     movt r0,#0xffff
     bx lr
 .balign 4
+#ifdef FAMILY_B
+/* An A-only HomeRoute library must never handle the second receiver. */
+dispatch_name: .asciz "ehr_dispatch_b"
+#else
 dispatch_name: .asciz "ehr_dispatch"
+#endif
 start_name: .asciz "ehr_screen_start"
 stop_name: .asciz "ehr_screen_stop"
 process_name: .asciz "ehr_screen_process"
