@@ -27,7 +27,7 @@
 
 HomeRoute is a [NEMESIS](https://github.com/xwtk/hmg_nemesis) package that shows a CarPlay map alongside the clock and vehicle widget on the stock Gen5W Home screen. The iPhone sends a separate map view. HomeRoute doesn't crop the main CarPlay display or draw directions on the car's own map.
 
-**HomeRoute 1.0.5** (`homeroute`) was submitted for NEMESIS store approval on 2026-12-28. Submission does not mean it is available yet. Check [compatibility](#compatibility) before installing. GitHub’s **Download ZIP** contains source code, not an installer.
+**HomeRoute 1.0.6** (`homeroute`) fixes an installation error in 1.0.5. On some head units, the installer could stop at `libCarPlayCore.so` before checking whether the receiver was supported. Check [compatibility](#compatibility) before installing. GitHub’s **Download ZIP** contains source code, not an installer.
 
 ## Home screen
 
@@ -56,7 +56,7 @@ Earlier builds showed Apple Maps and Google Maps over wired CarPlay on a US EV6 
 
 ### Other vehicles and regions
 
-HomeRoute 1.0.5 includes two receiver layouts in one installer. The first was observed on a US EV6 (`260507`), the second on a US K5 (`260903`). Thanks to [Nyx-Asteria](https://github.com/Nyx-Asteria/homeroute/commit/7010e67ec695d02174ac248f92b1fb904dc4b0422e288e00efdc41416937bff0) for identifying the second layout. The installer selects by file contents, not model name or date. The second layout has not been tested on a car by this project.
+HomeRoute includes two receiver layouts in one installer. The first was observed on a US EV6 (`260507`), the second on a US K5 (`260903`). Thanks to [Nyx-Asteria](https://github.com/Nyx-Asteria/homeroute/commit/7010e67ec695d02174ac248f92b1fb904dc4b0422e288e00efdc41416937bff0) for identifying the second layout. The installer selects by file contents, not model name or date. The second layout has not been tested on a car by this project.
 
 LivePatch processes each library separately. If only one display patch loads or the two patches do not match, HomeRoute leaves the secondary map off. A successful installation alone does not confirm the phone will send a map.
 
@@ -97,7 +97,9 @@ python tools/build.py --stock <decoded-system> --sdk <Android-SDK> --receiver .l
 
 The decoder build also needs Git Bash, GNU Make (`HOMEROUTE_MAKE` can select its executable) and the [FFmpeg 6.1.7 source archive](https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz) at `.local/ffmpeg-6.1.7.tar.xz` or supplied with `--ffmpeg-archive`. The builder checks the pinned archive hash before extracting it.
 
-Output: `dist/homeroute-1.0.5.zip`. The install ZIP carries exact-input binary deltas, its own decoder and Porter patches, not full OEM libraries. It includes the matching FFmpeg source and relink kit at `files/codec-notices/ffmpeg-source-and-relink.zip`. Decoder tests use host FFmpeg to generate silent synthetic video. Review video-patent obligations before publication.
+Output: `dist/homeroute-1.0.6.zip`. The install ZIP carries exact-input binary deltas, its own decoder and Porter patches, not full OEM libraries. It includes the matching FFmpeg source and relink kit at `files/codec-notices/ffmpeg-source-and-relink.zip`. Decoder tests use host FFmpeg to generate silent synthetic video. Review video-patent obligations before publication.
+
+Run `HOMEROUTE_PATCH_SHELL=mksh python3 tests/test_scripts.py -k patch_wrapper` on Linux to check receiver selection with Android-style shell patterns. Bash alone does not catch the 1.0.5 parsing bug.
 
 Build before running `python -m unittest tests.test_gates tests.test_patch.PatchTests`. The ARM checks run against the receiver images reconstructed from the current install ZIP, not a separately generated patch.
 
