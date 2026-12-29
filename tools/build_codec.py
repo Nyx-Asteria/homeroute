@@ -69,15 +69,15 @@ def run(*args, cwd=ROOT):
     subprocess.run([str(arg) for arg in args], cwd=cwd, check=True)
 
 
-def build(ndk, output, archive, bash, make):
+def build(ndk, output, archive, bash, make, strip_dynamic):
     work = ROOT / '.local/build/codec'
     work.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     source, ffbuild, configure = build_ffmpeg(ndk, archive, bash, make, work)
-    stage_decoder(ndk, output, archive, work, source, ffbuild, configure)
+    stage_decoder(ndk, output, archive, work, source, ffbuild, configure, strip_dynamic)
 
 
-def stage_decoder(ndk, output, archive, work, source, ffbuild, configure):
+def stage_decoder(ndk, output, archive, work, source, ffbuild, configure, strip_dynamic):
     compiler = ndk / 'bin/clang++.exe'
     objects = []
     for cpp in sorted(SOURCE.glob('*.cpp')):
@@ -100,7 +100,7 @@ def stage_decoder(ndk, output, archive, work, source, ffbuild, configure):
     debug = work / 'libhomeroutes_codec-test.so'
     shutil.copyfile(work / name, debug)
     shutil.copyfile(debug, output)
-    run(sys.executable, STRIP_DYNAMIC, output)
+    run(sys.executable, strip_dynamic, output)
     run(ndk / 'bin/llvm-strip.exe', '--strip-unneeded', output)
     notices = output.parent / 'codec-notices'
     notices.mkdir(exist_ok=True)
@@ -113,7 +113,7 @@ def stage_decoder(ndk, output, archive, work, source, ffbuild, configure):
             bundle.write(work / file, file)
         for file in notices.iterdir():
             bundle.write(file, file.name)
-        bundle.write(STRIP_DYNAMIC, STRIP_DYNAMIC.name)
+        bundle.write(strip_dynamic, 'strip_gnu_dynamic.py')
         bundle.writestr('configure.txt', shlex.join([FFMPEG + '/configure', *configure[1:]]) + '\n')
         bundle.writestr('link.rsp', '\n'.join(link) + '\n')
         bundle.writestr('RELINK.txt', 'Extract and configure the included FFmpeg source with configure.txt;\n'
@@ -132,5 +132,6 @@ if __name__ == '__main__':
     parser.add_argument('--ffmpeg-archive', type=Path, default=ARCHIVE)
     parser.add_argument('--bash', type=Path, default=Path('C:/Program Files/Git/usr/bin/bash.exe'))
     parser.add_argument('--make', type=Path, default=os.environ.get('HOMEROUTE_MAKE'))
+    parser.add_argument('--strip-dynamic', type=Path, default=STRIP_DYNAMIC)
     args = parser.parse_args()
-    build(args.ndk, args.output, args.ffmpeg_archive, args.bash, args.make)
+    build(args.ndk, args.output, args.ffmpeg_archive, args.bash, args.make, args.strip_dynamic)

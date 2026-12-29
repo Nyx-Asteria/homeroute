@@ -27,7 +27,7 @@
 
 HomeRoute is a [NEMESIS](https://github.com/xwtk/hmg_nemesis) package that shows a CarPlay map alongside the clock and vehicle widget on the stock Gen5W Home screen. The iPhone sends a separate map view. HomeRoute doesn't crop the main CarPlay display or draw directions on the car's own map.
 
-**HomeRoute 1.0.4 (in development)** uses the package ID `homeroute`. Check [compatibility](#compatibility) before installing. Use the installer asset under [Releases](https://github.com/distantsoil/homeroute/releases), not GitHub’s **Download ZIP** for the source tree.
+**HomeRoute 1.0.5** (`homeroute`) was submitted for NEMESIS store approval on 2026-12-28. Submission does not mean it is available yet. Check [compatibility](#compatibility) before installing. GitHub’s **Download ZIP** contains source code, not an installer.
 
 ## Home screen
 
@@ -56,7 +56,11 @@ Earlier builds showed Apple Maps and Google Maps over wired CarPlay on a US EV6 
 
 ### Other vehicles and regions
 
-With CarPlay/AA 1.0.27, **1.0.3 passes offline install checks for 220 firmware listings**. The original Launcher patch failed on 112 of those, including Canadian Ioniq 5 `260206` and US Ioniq Electric `260507` builds. This is not on-car validation. The September receiver family is not supported.
+HomeRoute 1.0.5 includes two receiver layouts in one installer. The first was observed on a US EV6 (`260507`), the second on a US K5 (`260903`). Thanks to [Nyx-Asteria](https://github.com/Nyx-Asteria/homeroute/commit/7010e67ec695d02174ac248f92b1fb904dc4b0422e288e00efdc41416937bff0) for identifying the second layout. The installer selects by file contents, not model name or date. The second layout has not been tested on a car by this project.
+
+LivePatch processes each library separately. If only one display patch loads or the two patches do not match, HomeRoute leaves the secondary map off. A successful installation alone does not confirm the phone will send a map.
+
+**Older Launcher errors:** If `livepatch-homeroute.log` reports that `view/T;->onClick` is missing, check which version you tried. Since 1.0.3, HomeRoute handles taps on the map view instead of patching that listener. This removes that particular dependency. The rest of the Launcher, DiPO and receiver checks still have to pass.
 
 **Don't override a compatibility warning.** Preinstall code 2 means an unsupported or missing Android API level; code 3 means an unsupported or missing CPU architecture. An **unsupported CarPlay receiver** error means the installed CarPlay/AA files do not match the receiver HomeRoute can patch. If LivePatch rejects a target, report its name and the error message. Do not force the patch or change the base package to work around it.
 
@@ -77,23 +81,23 @@ These results apply only to the tested receiver build. Original screenshots and 
 
 Building a custom Gen5W launcher? [Hosting a HomeRoute map in your launcher](docs/launcher-integration.md) explains how to size a map panel, handle taps and restore fallback content when the phone disconnects. [Download the PDF](docs/launcher-integration.pdf).
 
-The guide describes a proposed integration. HomeRoute 1.0.3 supports the factory Home screen only and does not expose a third-party SDK.
+The guide describes a proposed integration. HomeRoute supports the factory Home screen only and does not expose a third-party SDK.
 
 ## Local build
 
 The Windows build uses sibling checkouts of [hmg_nemesis](https://github.com/xwtk/hmg_nemesis) for Porter and packaging, and [projection.carplay-aa](https://github.com/xwtk/projection.carplay-aa) for `native/livepatch/strip_gnu_dynamic.py`. Neither checkout is modified.
 
-Use an authorized decoded firmware tree. Place the loaded `libCarPlayCore.so` and `libCarPlayUtils.so` and current `Launcher_WP3.odex` and `HKMC_DiPO.odex` in `.local/car/` or specify `--receiver`. Don't commit these files.
+Use an authorized decoded firmware tree. Supply the effective CarPlay/AA 1.0.27 `libCarPlayCore.so` and `libCarPlayUtils.so` in separate directories for family A (`--receiver`) and B (`--receiver-b`). Include the current `Launcher_WP3.odex` and `HKMC_DiPO.odex` in the A directory. Don't commit these files.
 
 The [builder](tools/build.py) expects NDK r21e targeting API 19, Android SDK platform 30, Java 17, `%TEMP%/jdkdl/r8.jar`, and `%TEMP%/bak/baksmali.jar` with its smali dependencies in `%TEMP%/bak/jars/`. Full upstream Guava 27.1-android and failureaccess 1.0.1 JARs belong in `.local/toolchain/porter/`; the pruned CLI-tool copies are not compatible with Porter's assembler. The builder does not download firmware or install anything.
 
 ```text
-python tools/build.py --stock <decoded-system> --sdk <Android-SDK>
+python tools/build.py --stock <decoded-system> --sdk <Android-SDK> --receiver .local/car --receiver-b .local/firmware-crawl/native-replay/september-family-observed-k5-1.0.27
 ```
 
 The decoder build also needs Git Bash, GNU Make (`HOMEROUTE_MAKE` can select its executable) and the [FFmpeg 6.1.7 source archive](https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz) at `.local/ffmpeg-6.1.7.tar.xz` or supplied with `--ffmpeg-archive`. The builder checks the pinned archive hash before extracting it.
 
-Output: `dist/homeroute-1.0.4.zip`. The install ZIP carries exact-input binary deltas, its own decoder and Porter patches, not full OEM libraries. It includes the matching FFmpeg source and relink kit at `files/codec-notices/ffmpeg-source-and-relink.zip`. Decoder tests use host FFmpeg to generate silent synthetic video. Review video-patent obligations before publication.
+Output: `dist/homeroute-1.0.5.zip`. The install ZIP carries exact-input binary deltas, its own decoder and Porter patches, not full OEM libraries. It includes the matching FFmpeg source and relink kit at `files/codec-notices/ffmpeg-source-and-relink.zip`. Decoder tests use host FFmpeg to generate silent synthetic video. Review video-patent obligations before publication.
 
 Build before running `python -m unittest tests.test_gates tests.test_patch.PatchTests`. The ARM checks run against the receiver images reconstructed from the current install ZIP, not a separately generated patch.
 
@@ -161,5 +165,4 @@ If an issue occurs, take a note of the time it occurs and plug the hmg_diag USB 
 * At the start of your drive, plug the USB stick in and tap ok
 * When the issue occurs, note the time, take a mental note and wait two minutes before unplugging the log.
 
-In both cases the log bundles can be uploaded and sent as an issue. Note that the log bundles contain location data and other data you may not wish to share publicly. 
-Apple logs are short lived, and wrap quickly so the long running log is always preferred in a reproducible fault case 
+Keep raw log bundles private. For a public issue, include the software and package versions, the failing target and a redacted error. For a reproducible fault, prefer a long recording because the CarPlay log buffer wraps quickly.

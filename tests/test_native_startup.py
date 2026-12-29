@@ -4,15 +4,19 @@ Uses existing NDK/Unicorn and private ELF export metadata, with syscall doubles
 for listener races; never executes OEM transport/security routines.
 HOMEROUTES_STOCK may override the local stock path.
 """
+import io
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
 import unittest
 
-from tests.test_gates import Machine, ROOT, OBJECT, RETURN, STACK, FAMILY_B, family_b_display, UC_ARM_REG_PC
+from tests.test_gates import Machine, ROOT, OBJECT, RETURN, STACK, FAMILY_B, receiver_images, UC_ARM_REG_PC
 from native_patch import Elf
+
+CORE_PROFILE = ('AirPlayReceiverSessionSetup', 'AirPlayReceiverSessionScreen_Create')
 
 
 class Startup:
@@ -96,7 +100,7 @@ class Startup:
 
     def address(self):
         _, base, core = self.libraries['libCarPlayCore.so']
-        if self.machine.get(0) != base + core.symbol('AirPlayReceiverSessionScreen_Create'):
+        if self.machine.get(0) not in (base + core.symbol(name) for name in CORE_PROFILE):
             raise AssertionError('Receiver base resolved using the wrong owner')
         self.machine.put(self.machine.get(1), 0, base, 0, 0)
         return 1
@@ -243,7 +247,7 @@ class DisplayStartup(Startup):
 
 class ListenerLifecycle(Startup):
     """Run receive and subsequent retirement; OEM calls stay explicit doubles."""
-    def __init__(self, image, libraries, error=None, *, expiry=None, owner=0, renderer=False):
+    def __init__(self, image, libraries, error=None, *, expiry=None, owner=0):
         self.events = []
         self.freed = []
         self.outer = OBJECT + 0x1000
@@ -275,7 +279,7 @@ class ListenerLifecycle(Startup):
             'pthread_join': self.join, 'close': self.close, 'shutdown': self.shutdown,
             'malloc': lambda: self.idle_event, 'free': self.free,
         })
-        if renderer and not self.initialize():
+        if owner and not self.initialize():
             raise AssertionError('Renderer JNI initialization failed')
         self.machine.put(OBJECT + 0x200, OBJECT + 0x400)
         for slot, callback in ((4, self.attach), (5, lambda: self.event('detach')),
@@ -481,10 +485,10 @@ class ListenerLifecycle(Startup):
     def receive(self, stopped=False):
         return self.call('ehr_test_receive', int(stopped))
 
-    def alternate(self, operation, owner):
+    def alternate(self, operation, owner, dispatch='ehr_dispatch'):
         arguments = OBJECT + 0x808
         self.machine.put(arguments, owner)
-        return self.call('ehr_dispatch', 1, operation, arguments)
+        return self.call(dispatch, 1, operation, arguments)
 
     def retire(self):
         self.call('Java_ev_homeroutes_Bridge_shutdown', OBJECT, OBJECT + 0x100)
@@ -493,17 +497,17 @@ class ListenerLifecycle(Startup):
 def family_b_libraries():
     stock = FAMILY_B.parents[1] / 'porter-inputs/sept-us-k5/stock/lib'
     return {
-        'libCarPlayCore.so': (1, 0x10000000, Elf(family_b_display(core=True)[1])),
+        'libCarPlayCore.so': (1, 0x10000000, Elf(receiver_images('b')['core'][1])),
         'libCarPlayCoreUtils.so': (2, 0x20000000, Elf((stock / 'libCarPlayCoreUtils.so').read_bytes())),
     }
 
 
 def map_family_b(startup):
-    """Run the actual display gates. Model only the loader and the stock info producer."""
+    """Map both packaged receiver images at nonzero bases and model loader resolution."""
     m = startup.machine
     _, core, elf = startup.libraries['libCarPlayCore.so']
     utils = 0x30000000
-    image = family_b_display()[1]
+    image = receiver_images('b')['utils'][1]
     m.map_image(elf.data, core)
     m.map_image(image, utils)
     width = utils + Elf(image).symbol('ScreenStreamSetWidthHeight')
@@ -522,7 +526,7 @@ class NativeStartupTests(unittest.TestCase):
         ndk = ROOT / '.local/toolchain/android-ndk-r21e/toolchains/llvm/prebuilt/windows-x86_64'
         stock = Path(os.environ.get('HOMEROUTES_STOCK', 'C:/temp/hud-research/system-full'))
         cls.libraries = {
-            'libCarPlayCore.so': (1, 0x10000000, Elf((ROOT / '.local/car/libCarPlayCore.so').read_bytes())),
+            'libCarPlayCore.so': (1, 0x10000000, Elf(receiver_images('a')['core'][1])),
             'libCarPlayCoreUtils.so': (2, 0x20000000, Elf((stock / 'lib/libCarPlayCoreUtils.so').read_bytes())),
         }
         temporary = tempfile.TemporaryDirectory(prefix='homeroutes-native-startup-')
@@ -655,17 +659,67 @@ EXPORT int ehr_test_receive(int stop_first) {
         self._exercise_screen_callbacks()
 
     def test_family_b_display_delivers_frames_to_native_renderer(self):
-        self._exercise_screen_callbacks(family_b=True)
+        from tests.test_codec import DecoderMachine
+        from tests.test_lifecycle import jdk_tool
 
-    def _exercise_screen_callbacks(self, family_b=False):
+        # Feed an independently encoded frame at Home's full map resolution.
+        encoded = subprocess.check_output([
+            'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'smptebars=size=832x720:rate=15',
+            '-frames:v', '1', '-an', '-c:v', 'libx264', '-profile:v', 'baseline',
+            '-pix_fmt', 'yuv420p', '-x264-params', 'threads=1:keyint=1:bframes=0',
+            '-f', 'h264', 'pipe:1'], timeout=10)
+        reference = subprocess.check_output([
+            'ffmpeg', '-v', 'error', '-f', 'h264', '-i', 'pipe:0', '-frames:v', '1',
+            '-f', 'rawvideo', '-pix_fmt', 'yuv420p', 'pipe:1'], input=encoded, timeout=10)
+        units = re.split(b'\x00\x00\x00?\x01', encoded)[1:]
+        sps, pps, idr = [unit for unit in units if unit[0] & 31 in (7, 8, 5)]
+        header = b'\0\0\0\1' + sps + b'\0\0\0\1' + pps
+        record = (b'\1' + sps[1:4] + b'\xff\xe1' + struct.pack('>H', len(sps)) + sps
+                  + b'\1' + struct.pack('>H', len(pps)) + pps)
+        self.assertLessEqual(len(header), 64)
+        self.assertLess(len(idr), 65536)
+        frames = self._exercise_screen_callbacks((record, header, struct.pack('>I', len(idr)) + idr))
+
+        with tempfile.TemporaryDirectory() as classes:
+            subprocess.run([jdk_tool('javac'), '--release', '8', '-d', classes,
+                            ROOT / 'native/java/ev/homeroutes/Avc.java', ROOT / 'tests/FrameReplay.java'],
+                           check=True, timeout=20)
+            converted = io.BytesIO(subprocess.check_output(
+                [jdk_tool('java'), '-cp', classes, 'ev.homeroutes.FrameReplay'],
+                input=frames, timeout=10))
+
+        decoder = DecoderMachine()
+        scratch = decoder.allocate(len(encoded) + 16)
+        for width in (4, 2):
+            with self.subTest(nal_bytes=width):
+                handle = decoder.call('hr_decoder_create', 832, 720)
+                self.assertNotEqual(handle, 0)
+                try:
+                    for is_picture in (False, True):
+                        size, = struct.unpack('>I', converted.read(4))
+                        self.assertLessEqual(size, len(encoded) + 16)
+                        packet = converted.read(size)
+                        self.assertEqual(len(packet), size)
+                        decoder.uc.mem_write(scratch, packet)
+                        status = decoder.call('hr_decoder_decode', handle, scratch, size, OBJECT)
+                        self.assertEqual(status, int(is_picture))
+                    w, h, pixels = decoder.picture()
+                    self.assertEqual((w, h), (832, 720))
+                    self.assertTrue(pixels == reference, 'Decoded Home pixels differ from FFmpeg')
+                finally:
+                    decoder.call('hr_decoder_destroy', handle)
+        self.assertEqual(converted.read(), b'')
+
+    def _exercise_screen_callbacks(self, sample=None):
+        family_b = sample is not None
         owner, inner, other = OBJECT + 0xc00, OBJECT + 0x1400, OBJECT + 0x1500
         libraries = family_b_libraries() if family_b else self.libraries
-        listener = ListenerLifecycle(self.image, libraries, owner=owner, renderer=True)
+        listener = ListenerLifecycle(self.image, libraries, owner=owner)
         m = listener.machine
         start, process_data, stop = 'ehr_screen_start', 'ehr_screen_process', 'ehr_screen_stop'
         if family_b:
             core, base = map_family_b(listener)
-            utils = Elf(family_b_display()[1])
+            utils = Elf(receiver_images('b')['utils'][1])
             def entry(name):
                 return base + utils.symbol('ScreenStream' + name)
             start, process_data, stop = entry('Start'), entry('ProcessData'), entry('Stop')
@@ -700,19 +754,44 @@ EXPORT int ehr_test_receive(int stop_first) {
         else:
             m.put(listener.outer + 0x2f0, inner)
         config, packet = OBJECT + 0x1600, OBJECT + 0x1700
-        header = bytes.fromhex('00000001 6742001ff40680b720 00000001 68ce3c80')
-        payload = bytes.fromhex('00000002 6522')
+        frames = bytearray()
+        if family_b:
+            record, header, payload = sample
+            packet = 0x40000000
+            m.uc.mem_map(packet, 0x11000)
+        else:
+            header = bytes.fromhex('00000001 6742001ff40680b720 00000001 68ce3c80')
+            payload = bytes.fromhex('00000002 6522')
+        nal_bytes = 4
         m.uc.mem_write(packet, payload)
-        for screen, address in ((inner, config), (other, config + 0x40)):
-            m.uc.mem_write(address, header)
-            m.put(screen + 12, address, len(header), 0, 4)
-            if not family_b:
-                m.put(screen + 8, 1)
-                m.put(screen + 28, 832, 720)
-            else:
-                if screen == other:
-                    listener.call(entry('SetDelegateContext'), screen, 1)
+        if family_b:
+            # Run both stock format converters, not a pre-filled ScreenStream.
+            _, helpers, lib = libraries['libCarPlayCoreUtils.so']
+            m.map_image(lib.data, helpers)
+            convert = helpers + lib.symbol('H264ConvertAVCCtoAnnexBHeader')
+            allocations = iter((config, config + 0x40))
+            def allocate(cpu):
+                self.assertEqual(cpu.get(0), len(header))
+                cpu.external_return(next(allocations))
+            def copy(cpu):
+                dst, src, size = cpu.get(0), cpu.get(1), cpu.get(2)
+                cpu.uc.mem_write(dst, bytes(cpu.uc.mem_read(src, size)))
+                cpu.external_return(dst)
+            listener.externals.update({
+                base + 0x13970: lambda cpu: cpu.uc.reg_write(UC_ARM_REG_PC, convert),
+                base + 0x1397c: allocate,
+                base + 0x13934: lambda cpu: cpu.external_return(listener.free()),
+                helpers + 0xea60: copy,
+            })
+            avcc = OBJECT + 0x1800
+            m.uc.mem_write(avcc, record)
+            listener.call(entry('SetDelegateContext'), other, 1)
+            for screen in (inner, other):
                 listener.call(entry('SetWidthHeight'), screen, 832, 720)
+        else:
+            for screen, address in ((inner, config), (other, config + 0x40)):
+                m.uc.mem_write(address, header)
+                m.put(screen + 8, 1, address, len(header), 0, 4, 832, 720)
 
         token = 0x123456789abcdef0
         calls, completed, buffers = [], [], {}
@@ -744,8 +823,15 @@ EXPORT int ehr_test_receive(int stop_first) {
             # Header in r3; the final jlong is 8-byte aligned after five stack words.
             data, nal, width, height, first, session = struct.unpack('<5I4xQ', m.uc.mem_read(m.get(13), 32))
             self.assertEqual(buffers[m.get(3)], (config, len(header)))
+            self.assertEqual(m.uc.mem_read(config, len(header)), header)
             self.assertEqual(buffers[data], (packet, len(payload)))
-            self.assertEqual((nal, width, height), (4, 832, 720))
+            self.assertEqual((nal, width, height), (nal_bytes, 832, 720))
+            if family_b and first:
+                frames.append(nal)
+                for ref in (m.get(3), data):
+                    address, length = buffers[ref]
+                    frames.extend(struct.pack('>I', length))
+                    frames.extend(m.uc.mem_read(address, length))
             calls.append(('frame', first, session))
             return 0
 
@@ -773,6 +859,8 @@ EXPORT int ehr_test_receive(int stop_first) {
         if family_b:
             self.assertEqual(listener.call(session_start, listener.outer, 1), 0)
             self.assertEqual(m.words(listener.outer + 0x2f0, 1), (inner,))
+            self.assertEqual(process(inner), rejected)
+            self.assertEqual(listener.call(entry('SetAVCC'), inner, avcc, len(record)), 0)
         else:
             self.assertEqual(listener.call(start, inner), 0)
         self.assertEqual(process(inner), 0)
@@ -785,13 +873,28 @@ EXPORT int ehr_test_receive(int stop_first) {
         self.assertEqual(calls, expected)
 
         if family_b:
+            # A truncated replacement must leave the current decoder configuration usable.
+            self.assertNotEqual(listener.call(entry('SetAVCC'), inner, avcc, len(record) - 1), 0)
+            self.assertNotIn(config, listener.freed)
+            self.assertEqual(process(inner), 0)
+            expected.append(('frame', 0, token))
+            nal_bytes = 2
+            payload = payload[2:]
+            m.uc.mem_write(packet, payload)
+            m.uc.mem_write(avcc + 4, b'\xfd')
+            self.assertEqual(listener.call(entry('SetAVCC'), inner, avcc, len(record)), 0)
+            self.assertEqual(listener.freed.count(config), 1)
+            config += 0x40
+            self.assertEqual(process(inner), 0)
+            expected.append(('frame', 1, token))
+            self.assertEqual(calls, expected)
             for who, kind, handled in ((owner, 110, False), (other, 111, False), (owner, 111, True)):
                 m.set(13, STACK)
                 m.set(5, who)
                 m.set(12, kind)
                 target = m.run(core + 0xf766, {core + 0xf76a, core + 0xf786}, listener.externals)
                 self.assertEqual(target, core + (0xf786 if handled else 0xf76a))
-                self.assertEqual(listener.alternate(4, owner), int(not handled))
+                self.assertEqual(listener.alternate(4, owner, 'ehr_dispatch_b'), int(not handled))
         else:
             self.assertEqual(listener.alternate(5, owner), 1)
         self.assertEqual(listener.call(start, inner), rejected)
@@ -812,6 +915,7 @@ EXPORT int ehr_test_receive(int stop_first) {
         self.assertEqual(listener.freed.count(config), 1)
         self.assertEqual(calls, expected + [('stopped', token)])
         self.assertEqual(listener.properties['sys.ehr.status'], 'loaded')
+        return frames
 
     def test_explicit_stop_only_consumes_the_matching_registration(self):
         owner, unrelated = OBJECT + 0xc00, OBJECT + 0xc04
@@ -859,14 +963,67 @@ EXPORT int ehr_test_receive(int stop_first) {
                     listener.retire()
 
     def test_android19_binds_actual_exporters_and_completes_initialization(self):
-        startup = Startup(self.image, self.libraries)
-        self.assertNotIn('CFDictionaryGetValue', self.libraries['libCarPlayCore.so'][2].symbols)
+        for family, libraries in [('a', self.libraries), ('b', family_b_libraries())]:
+            with self.subTest(family=family):
+                startup = Startup(self.image, libraries)
+                self.assertNotIn('CFDictionaryGetValue', libraries['libCarPlayCore.so'][2].symbols)
+                self.assertEqual(startup.initialize(), 1)
+                self.assertEqual(startup.properties['sys.ehr.status'], 'native-bound')
+                self.assertEqual(startup.methods, ['frame', 'started', 'stopped'])
+                for export in (*CORE_PROFILE, 'AirPlayReceiverSessionScreen_StopSession',
+                               'AirPlayReceiverSessionGetDispatchQueue'):
+                    self.assertIn((1, export), startup.bindings)
+                self.assertIn((2, 'CFRetain'), startup.bindings)
+                self.assertIn((2, 'dispatch_async_f'), startup.bindings)
+
+    def test_mixed_or_non_thumb_profile_fails_before_jni_and_allows_retry(self):
+        libraries = family_b_libraries()
+        core = libraries['libCarPlayCore.so'][2]
+        other = self.libraries['libCarPlayCore.so'][2]
+        for name in CORE_PROFILE:
+            original = core.symbol(name)
+            for offset in (other.symbol(name), original & ~1):
+                with self.subTest(name=name, offset=hex(offset)):
+                    startup = Startup(self.image, libraries)
+                    core.symbols[name] = offset
+                    try:
+                        self.assertEqual(startup.initialize(), 0)
+                        self.assertEqual(startup.properties['sys.ehr.status'], 'unsupported-receiver-profile')
+                        self.assertEqual(startup.methods, [])
+                    finally:
+                        core.symbols[name] = original
+                    self.assertEqual(startup.initialize(), 1)
+
+    def test_family_b_stream_refusals_resume_stock_without_changing_reply(self):
+        startup = DisplayStartup(self.image, family_b_libraries())
+        reads = []
+        def read_number():
+            reads.append(startup.key())
+            return startup.get_number()
+        startup.cf['CFDictionaryGetInt64'] = read_number
         self.assertEqual(startup.initialize(), 1)
-        self.assertEqual(startup.properties['sys.ehr.status'], 'native-bound')
-        self.assertEqual(startup.methods, ['frame', 'started', 'stopped'])
-        self.assertIn((1, 'AirPlayReceiverSessionGetDispatchQueue'), startup.bindings)
-        self.assertIn((2, 'CFRetain'), startup.bindings)
-        self.assertIn((2, 'dispatch_async_f'), startup.bindings)
+        core, _ = map_family_b(startup)
+        m = startup.machine
+        primary = startup.object({'type': 110})
+        streams = startup.object([primary])
+        reply = startup.object({'streams': streams})
+        for ready, kind, connection in [(False, 111, 1), (True, 110, 1), (True, 111, 0)]:
+            with self.subTest(ready=ready, kind=kind, connection=connection):
+                if ready:
+                    startup.call('Java_ev_homeroutes_Bridge_ready', OBJECT, OBJECT + 0x100)
+                m.set(11, OBJECT + 0xc00)
+                m.set(7, startup.object({'streamConnectionID': connection}))
+                m.set(10, kind)
+                m.put(STACK + 0x58, reply)
+                before = m.registers()
+                target = m.run(core + 0x117a0, {core + 0x117a4, core + 0x117ac}, startup.externals)
+                self.assertEqual(target, core + 0x117a4)
+                self.assertEqual(reads, ['streamConnectionID'] if ready and kind == 111 else [])
+                before[0] = core + 0x200c8
+                self.assertEqual(m.registers(), before)
+                self.assertEqual(startup.objects[reply], {'streams': streams})
+                self.assertEqual(startup.objects[streams], [primary])
+                self.assertEqual(startup.objects[primary], {'type': 110})
 
     def test_family_b_display_selection_and_feature_offer_through_both_gates(self):
         startup = DisplayStartup(self.image, family_b_libraries())
@@ -908,7 +1065,7 @@ EXPORT int ehr_test_receive(int stop_first) {
 
     def test_family_b_idle_and_full_teardown_preserve_the_primary_display(self):
         owner = OBJECT + 0xc00
-        listener = ListenerLifecycle(self.image, family_b_libraries(), owner=owner, renderer=True)
+        listener = ListenerLifecycle(self.image, family_b_libraries(), owner=owner)
         core, _ = map_family_b(listener)
         m = listener.machine
         for who, primary, expected in [(owner, 0, 1), (OBJECT, 0, 0), (OBJECT, 7, 7)]:
@@ -924,7 +1081,7 @@ EXPORT int ehr_test_receive(int stop_first) {
             m.run(core + 0xf802, {core + 0xf806}, listener.externals)
             self.assertEqual(m.registers()[:2], [who, 0x12345])
             self.assertEqual(m.get(13), STACK)
-            self.assertEqual(listener.alternate(4, owner), int(who != owner))
+            self.assertEqual(listener.alternate(4, owner, 'ehr_dispatch_b'), int(who != owner))
 
     def test_secondary_map_selection_preserves_primary_and_is_idempotent(self):
         startup = DisplayStartup(self.image, self.libraries)
@@ -1029,7 +1186,7 @@ EXPORT int ehr_test_receive(int stop_first) {
         self.assertEqual(startup.objects[displays], [alternate])
 
     def test_missing_export_fails_closed_with_retained_name_then_retries(self):
-        for symbol in ('CFDictionaryGetValue', 'AirPlayReceiverSessionScreen_Create',
+        for symbol in ('CFDictionaryGetValue', *CORE_PROFILE,
                        'AirPlayReceiverSessionScreen_StopSession',
                        'AirPlayReceiverSessionGetDispatchQueue', 'CFRetain', 'dispatch_async_f',
                        'kCFLArrayCallBacksCFLTypes', 'kCFLDictionaryKeyCallBacksCFLTypes',

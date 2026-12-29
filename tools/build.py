@@ -79,10 +79,31 @@ def stage_package(source, destination, legal_dir):
         shutil.copyfile(legal_dir/name, files/f'HomeRoute-{name}.txt')
 
 
+def build_receivers(clang, lld, arm, receiver, receiver_b):
+    linker=BUILD/'gates.ld'
+    linker.write_text('SECTIONS { . = 0x30000; .gates : { *(.text.entry) *(.text*) *(.rodata*) } /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) *(.comment) *(.note*) } }\n')
+    inputs=[]
+    for suffix,pair in (('',receiver),('-b',receiver_b)):
+        for kind,library in native_patch.LIBRARIES.items():
+            name=kind+suffix
+            obj=BUILD/f'{name}.o'; elf=BUILD/f'{name}.elf'
+            defines=['-DCORE'] if kind=='core' else []
+            if suffix: defines.append('-DFAMILY_B')
+            run(clang,*arm,*defines,'-c',ROOT/'native/gates.S','-o',obj)
+            run(lld,'-static','--no-dynamic-linker','-e','info_gate' if kind=='core' else 'bridge_gate','-T',linker,'-o',elf,obj)
+            source=pair[kind]
+            patched=native_patch.patch(source,kind,*native_patch.gate_image(elf))
+            (BUILD/f'{Path(library).stem}{suffix}.so').write_bytes(patched)
+            (PACKAGE/'files'/f'{name}.delta').write_bytes(native_patch.delta(source,patched))
+            inputs.append(f'{name}|{native_patch.fingerprint(source)}|{native_patch.fingerprint(patched)}')
+    (PACKAGE/'files/inputs').write_text('\n'.join(inputs)+'\n',encoding='ascii',newline='\n')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stock', type=Path, required=True, help='authorized decoded system directory')
-    parser.add_argument('--receiver', type=Path, default=ROOT/'.local/car', help='actually loaded receiver libraries')
+    parser.add_argument('--receiver', type=Path, required=True, help='family A receiver libraries and installed app odex files')
+    parser.add_argument('--receiver-b', type=Path, required=True, help='family B receiver libraries')
     parser.add_argument('--ndk', type=Path, default=ROOT/'.local/toolchain/android-ndk-r21e/toolchains/llvm/prebuilt/windows-x86_64')
     parser.add_argument('--sdk', type=Path, default=os.environ.get('ANDROID_HOME'))
     parser.add_argument('--ffmpeg-archive', type=Path)
@@ -90,6 +111,8 @@ def main():
     parser.add_argument('--nemesis', type=Path, default=ROOT.parent/'hmg_nemesis')
     args=parser.parse_args()
     receiver=native_patch.receiver_inputs(args.receiver)
+    receiver_b=native_patch.receiver_inputs(args.receiver_b, family='b')
+    strip_dynamic=args.nemesis.parent.resolve()/'projection.carplay-aa/native/livepatch/strip_gnu_dynamic.py'
     temp=Path(os.environ['TEMP'])
     bak=args.bak or temp/'bak'
     BUILD.mkdir(parents=True,exist_ok=True)
@@ -102,25 +125,12 @@ def main():
         ROOT/'native/receiver.c','-o',PACKAGE/'files/libhomeroutes.so','-llog','-ldl')
     run(clang,*arm,'-fPIE','-pie',*link,ROOT/'native/apply.c','-o',PACKAGE/'bin/apply')
     run(sys.executable,ROOT/'tools/build_codec.py','--ndk',args.ndk,'--output',PACKAGE/'files/libhomeroutes_codec.so',
+        '--strip-dynamic',strip_dynamic,
         *(['--ffmpeg-archive', args.ffmpeg_archive] if args.ffmpeg_archive else []))
     shutil.copyfile(BUILD/'codec/ffmpeg-source-and-relink.zip',
                     PACKAGE/'files/codec-notices/ffmpeg-source-and-relink.zip')
-    run(sys.executable,ROOT.parent/'projection.carplay-aa/native/livepatch/strip_gnu_dynamic.py',
-        PACKAGE/'files/libhomeroutes.so',PACKAGE/'bin/apply')
-    linker=BUILD/'gates.ld'
-    linker.write_text('SECTIONS { . = 0x30000; .gates : { *(.text.entry) *(.text*) *(.rodata*) } /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) *(.comment) *(.note*) } }\n')
-    inputs=[]
-    for kind,library in native_patch.LIBRARIES.items():
-        obj=BUILD/(kind+'.o'); elf=BUILD/(kind+'.elf')
-        run(clang,*arm,*(['-DCORE'] if kind=='core' else []),'-c',ROOT/'native/gates.S','-o',obj)
-        run(lld,'-static','--no-dynamic-linker','-e','info_gate' if kind=='core' else 'bridge_gate','-T',linker,'-o',elf,obj)
-        gate,symbols=native_patch.gate_image(elf)
-        source=receiver[kind]
-        patched=native_patch.patch(source,kind,gate,symbols)
-        (BUILD/library).write_bytes(patched)
-        (PACKAGE/('files/'+kind+'.delta')).write_bytes(native_patch.delta(source,patched))
-        inputs.append(f'{kind}|{native_patch.fingerprint(source)}|{native_patch.fingerprint(patched)}')
-    (PACKAGE/'files/inputs').write_text('\n'.join(inputs)+'\n',encoding='ascii',newline='\n')
+    run(sys.executable,strip_dynamic,PACKAGE/'files/libhomeroutes.so',PACKAGE/'bin/apply')
+    build_receivers(clang,lld,arm,receiver,receiver_b)
     android=args.sdk/'platforms/android-30/android.jar'
     classes=BUILD/'classes'; dex=BUILD/'dex'; smali=BUILD/'smali'
     for directory in (classes,dex,smali):
@@ -185,7 +195,7 @@ def main():
     candidate = BUILD/output.name
     run(sys.executable,args.nemesis/'NEMESIS Source/tools/make_nemesis_package.py',PACKAGE,'-o',candidate)
     # A long-lived build host can have an obsolete native_patch in sys.modules.
-    run(sys.executable,ROOT/'tools/native_patch.py',candidate,args.receiver.resolve(),BUILD)
+    run(sys.executable,ROOT/'tools/native_patch.py',candidate,args.receiver.resolve(),BUILD,args.receiver_b.resolve())
     candidate.replace(output)
     print('Built locally; NOT INSTALLED:',output)
 

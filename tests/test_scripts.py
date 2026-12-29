@@ -204,15 +204,18 @@ p.write_text(json.dumps(values))
         files=self.path/'files'; files.mkdir(exist_ok=True)
         before=f'{kind} original'.encode(); after=f'{kind} patched'.encode()
         source=self.path/f'{kind} input'; target=self.path/f'{kind} output'
-        source.write_bytes(before); (files/f'{kind}.delta').write_bytes(after)
-        (files/'inputs').write_text(''.join(
-            f'{name}|{hashlib.md5(f"{name} original".encode()).hexdigest()}|'
-            f'{hashlib.md5(f"{name} patched".encode()).hexdigest()}\n' for name in ('core','utils')),newline='\n')
+        source.write_bytes(before)
+        rows=[]
+        for name in ('core','utils','core-b','utils-b'):
+            payload=f'{name} patched'.encode()
+            (files/f'{name}.delta').write_bytes(payload)
+            old=hashlib.md5(f'{name} original'.encode()).hexdigest()
+            rows.append(f'{name}|{old}|{hashlib.md5(payload).hexdigest()}\n')
+        (files/'inputs').write_text(''.join(rows),newline='\n')
         (self.path/'md5.py').write_text('''import hashlib,os,sys
 from pathlib import Path
 if os.environ.get("BAD_HASH") and Path(sys.argv[1]).name.endswith("output"): sys.exit(3)
-digest=hashlib.md5(Path(sys.argv[1]).read_bytes()).hexdigest()
-print(f"MD5 ({sys.argv[1]}) = {digest}" if os.environ.get("HASH_STYLE")=="bsd" else f"{digest}  {sys.argv[1]}")
+sys.stdout.write(hashlib.md5(Path(sys.argv[1]).read_bytes()).hexdigest())
 ''')
         # Native delta application has separate tests; this boundary double isolates the shell wrapper.
         (self.path/'apply.py').write_text('''import json,os,sys
@@ -223,14 +226,25 @@ payload=Path(sys.argv[1]).read_bytes()
 if os.environ.get("BAD_OUTPUT"): payload+=b"corrupt"
 with Path(sys.argv[3]).open("xb") as output: output.write(payload)
 ''')
-        self.program('md5','#!/bin/sh\nexec "$PYTHON" ./md5.py "$@"\n')
+        # Format the original shell path, not Python's converted Windows path.
+        self.program('md5','''#!/bin/sh
+digest=$("$PYTHON" ./md5.py "$@") || exit 1
+case "$HASH_STYLE" in
+bsd) echo "MD5 ($1) = $digest" ;;
+single) echo "$digest $1" ;;
+bare) echo "$digest" ;;
+malformed) echo "$digest  $1 extra" ;;
+*) echo "$digest  $1" ;;
+esac
+''')
         self.program('apply','#!/bin/sh\nexec "$PYTHON" ./apply.py "$@"\n')
         return source,target,before,after
 
     def test_patch_wrapper_accepts_exact_inputs_and_both_hash_formats(self):
-        for kind,style in (('core','bsd'),('utils','plain')):
-            with self.subTest(kind=kind):
-                source,target,before,after=self.patch_fixture(kind)
+        for name,style in (('core','bsd'),('utils-b','bare'),('core-b','single'),('utils','plain')):
+            with self.subTest(name=name,style=style):
+                kind=name.split('-')[0]
+                source,target,before,after=self.patch_fixture(name)
                 result=self.run_script('package/bin/patch',kind,self.posix(source),self.posix(target),HASH_STYLE=style)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(source.read_bytes(),before)
@@ -250,12 +264,64 @@ with Path(sys.argv[3]).open("xb") as output: output.write(payload)
                 self.assertFalse((self.path/'apply-calls.json').exists())
 
     def test_patch_wrapper_already_patched_returns_unchanged(self):
-        source,target,_,after=self.patch_fixture()
-        source.write_bytes(after)
-        result=self.run_script('package/bin/patch','core',self.posix(source),self.posix(target))
-        self.assertEqual(result.returncode,10,result.stderr)
-        self.assertEqual(source.read_bytes(),after)
+        for name in ('core','utils','core-b','utils-b'):
+            with self.subTest(name=name):
+                source,target,_,after=self.patch_fixture(name)
+                source.write_bytes(after)
+                result=self.run_script('package/bin/patch',name.split('-')[0],self.posix(source),self.posix(target))
+                self.assertEqual(result.returncode,10,result.stderr)
+                self.assertEqual(source.read_bytes(),after)
+                self.assertFalse(target.exists())
+                self.assertFalse((self.path/'apply-calls.json').exists())
+
+    def test_patch_wrapper_ignores_hashes_in_filenames(self):
+        source,target,before,after=self.patch_fixture('core-b')
+        for data,style in ((before,'plain'),(after,'bsd')):
+            with self.subTest(style=style):
+                path=source.with_name(f'input {hashlib.md5(data).hexdigest()} library')
+                path.write_bytes(b'unknown')
+                result=self.run_script('package/bin/patch','core',self.posix(path),self.posix(target),HASH_STYLE=style)
+                self.assertEqual(result.returncode,1)
+                self.assertFalse((self.path/'apply-calls.json').exists())
+        target=target.with_name(f'file {hashlib.md5(after).hexdigest()} output')
+        result=self.run_script('package/bin/patch','core',self.posix(source),self.posix(target),BAD_OUTPUT='1')
+        self.assertEqual(result.returncode,1)
+        self.assertIn('output validation failed',result.stdout)
         self.assertFalse(target.exists())
+
+    def test_patch_wrapper_rejects_wrong_kind_and_malformed_hash(self):
+        source,target,_,_=self.patch_fixture('utils-b')
+        for kind,style in (('core','plain'),('utils-b','plain'),('utils','malformed')):
+            with self.subTest(kind=kind,style=style):
+                result=self.run_script('package/bin/patch',kind,self.posix(source),self.posix(target),HASH_STYLE=style)
+                self.assertEqual(result.returncode,1)
+                self.assertFalse((self.path/'apply-calls.json').exists())
+
+    def test_patch_wrapper_validates_all_rows_before_accepting_a_match(self):
+        source,target,before,after=self.patch_fixture()
+        manifest=self.path/'files/inputs'
+        core,utils,core_b,utils_b=manifest.read_text().splitlines(keepends=True)
+        rows=core+utils+core_b+utils_b
+        args=('package/bin/patch','core',self.posix(source),self.posix(target))
+        for case,text in (
+            ('missing',core+utils+core_b),
+            ('unknown',rows.replace('utils-b|','other|')),
+            ('duplicate name',rows.replace('utils-b|','core|')),
+            ('duplicate source',rows.replace(core_b.split('|')[1],core.split('|')[1])),
+            ('already patched ambiguity',rows.replace(core_b.split('|')[1],core.split('|')[2].strip())),
+            ('invalid digest',rows[:-2]+'z\n'),
+            ('extra delimiter',rows[:-1]+'|\n'),
+            ('unterminated',rows[:-1]),
+            ('trailing partial',rows+'extra'),
+        ):
+            with self.subTest(case=case):
+                manifest.write_text(text,newline='\n')
+                self.assertEqual(self.run_script(*args).returncode,1)
+                self.assertEqual(source.read_bytes(),before)
+                self.assertFalse((self.path/'apply-calls.json').exists())
+        source.write_bytes(after)
+        manifest.write_text(rows+core,newline='\n')
+        self.assertEqual(self.run_script(*args).returncode,1)
         self.assertFalse((self.path/'apply-calls.json').exists())
 
     def test_patch_wrapper_rejects_wrong_output(self):
