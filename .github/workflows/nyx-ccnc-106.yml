@@ -1,0 +1,116 @@
+name: HomeRoute 1.0.6 ccNC USB test
+on:
+  push:
+    branches: [test/ccnc-widget-k5-upstream-1.0.6]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mksh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone exact test source
+        run: |
+          git clone --depth 1 --branch test/ccnc-widget-k5-upstream-1.0.6 https://github.com/Nyx-Asteria/homeroute.git source
+          test "$(git -C source rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: sudo apt-get update -qq && sudo apt-get install -y mksh
+      - working-directory: source
+        run: HOMEROUTE_PATCH_SHELL=mksh python3 tests/test_scripts.py -k patch_wrapper
+  package:
+    needs: mksh
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Clone exact test source
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch test/ccnc-widget-k5-upstream-1.0.6 https://github.com/Nyx-Asteria/homeroute.git source
+          if ($LASTEXITCODE -ne 0 -or (git -C source rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Source checkout mismatch' }
+      - name: Download pinned official installer
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://portal.xwtk.cloud/nemesis/v1/store/download/homeroute/1.0.5' -UserAgent 'NEMESIS/1.18.0' -OutFile "$env:RUNNER_TEMP/homeroute-1.0.5.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP/homeroute-1.0.5.zip" -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9e45943f637f90ec9e5f8bd0779af4c4c83c2edc3c72e52a796049e1caa14f24') { throw 'Official installer differs' }
+      - uses: actions/checkout@v5
+        with:
+          repository: xwtk/hmg_nemesis
+          ref: 83ffc52b849ba3fe2e8b585cac2c2796044f6293
+          path: hmg_nemesis
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned Android SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $original = $env:ANDROID_HOME
+          $sdk = Join-Path $env:RUNNER_TEMP 'homeroute-sdk'
+          New-Item -ItemType Directory -Path $sdk -Force | Out-Null
+          Copy-Item "$original/licenses" "$sdk/licenses" -Recurse
+          & "$original/cmdline-tools/latest/bin/sdkmanager.bat" "--sdk_root=$sdk" "platforms;android-19" "platforms;android-30" "build-tools;35.0.0"
+          if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed.' }
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+      - name: Prepare pinned Porter and baksmali tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bak = Join-Path $env:RUNNER_TEMP 'bak'
+          New-Item -ItemType Directory -Path "$bak/jars" -Force | Out-Null
+          & mvn -B -q -f source/tools/test-build/baksmali-pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy-dependencies "-DoutputDirectory=$bak/jars"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve pinned Java tools.' }
+          python source/tools/test-build/prepare-baksmali.py $bak source
+          if ($LASTEXITCODE -ne 0) { throw 'Porter toolchain preparation failed.' }
+          & java -jar "$bak/baksmali.jar" --version
+          if ($LASTEXITCODE -ne 0) { throw 'baksmali CLI validation failed.' }
+      - name: Host regression tests
+        working-directory: source
+        shell: pwsh
+        run: |
+          python -m unittest -v tests.test_ccnc_variant tests.test_lifecycle tests.test_java_startup tests.test_branding tests.test_scripts tests.test_patch.PatchTests.test_branch_direction_and_limits
+          if ($LASTEXITCODE -ne 0) { throw 'Host tests failed' }
+      - name: Build and sign companion, then build matching NEMESIS package
+        working-directory: source
+        env:
+          KEY_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          HOMEROUTE_WIDGET_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          HOMEROUTE_WIDGET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:KEY_B64 -or -not $env:HOMEROUTE_WIDGET_STORE_PASS -or -not $env:KEY_ALIAS) { throw 'Configure Android signing secrets.' }
+          if (-not $env:HOMEROUTE_WIDGET_KEY_PASS) { $env:HOMEROUTE_WIDGET_KEY_PASS = $env:HOMEROUTE_WIDGET_STORE_PASS }
+          $key = Join-Path $env:RUNNER_TEMP 'homeroute-test.p12'
+          try {
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:KEY_B64))
+            Remove-Item Env:KEY_B64
+            python tools/build_widget.py --sdk $env:ANDROID_HOME --keystore $key --alias $env:KEY_ALIAS
+            if ($LASTEXITCODE -ne 0) { throw 'Companion APK build failed.' }
+            Remove-Item $key -Force
+            Remove-Item Env:HOMEROUTE_WIDGET_STORE_PASS,Env:HOMEROUTE_WIDGET_KEY_PASS
+            $version = "1.0.6.$(1000 + [int]$env:GITHUB_RUN_NUMBER)"
+            python tools/test-build/build-release.py --baseline "$env:RUNNER_TEMP/homeroute-1.0.5.zip" --sdk $env:ANDROID_HOME --bak "$env:RUNNER_TEMP/bak" --widget dist/homeroute-ccnc-widget.apk --nemesis ../hmg_nemesis --version $version
+            if ($LASTEXITCODE -ne 0) { throw 'Release-derived native/Porter test build failed.' }
+            Remove-Item dist/homeroute-ccnc-widget.apk
+            git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
+            Get-ChildItem dist -File | Where-Object { $_.Name -match '\.(zip|apk)$' } | ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            } | Set-Content -Encoding ascii dist/SHA256SUMS
+          } finally { if (Test-Path $key) { Remove-Item $key -Force } }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HomeRoute-1.0.6-ccNC-USB
+          path: |
+            source/dist/HomeRoute-*-USB.zip
+            source/dist/homeroute-*.zip
+            source/dist/SHA256SUMS
+            source/dist/source-commit.txt
+          if-no-files-found: error
+          retention-days: 14

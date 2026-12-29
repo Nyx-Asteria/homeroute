@@ -29,6 +29,10 @@ HomeRoute is a [NEMESIS](https://github.com/xwtk/hmg_nemesis) package that shows
 
 **HomeRoute 1.0.6** (`homeroute`) fixes an installation error in 1.0.5. On some head units, the installer could stop at `libCarPlayCore.so` before checking whether the receiver was supported. Check [compatibility](#compatibility) before installing. GitHub’s **Download ZIP** contains source code, not an installer.
 
+## ccNC widget preview (optional)
+
+An experimental ccNC-only build is documented in [ccnc-widget](ccnc-widget/README.md). It uses the existing secondary CarPlay receiver with the ccNC live-surface extension API instead of patching the stock Launcher. The normal factory build and its compatibility requirements remain unchanged.
+
 ## Home screen
 
 **Stock Home** shows the built-in navigation map beside the clock and vehicle.

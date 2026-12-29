@@ -9,3 +9,7 @@ __pycache__/
 *.ppm
 *.key
 *.pem
+
+*.jks
+*.keystore
+*.p12

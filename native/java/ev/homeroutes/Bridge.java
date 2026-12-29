@@ -1,6 +1,7 @@
 package ev.homeroutes;
 
 import android.content.Context;
+import android.content.Intent;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
@@ -11,9 +12,10 @@ import android.util.Log;
 import android.view.Surface;
 import java.nio.ByteBuffer;
 
-/** Lives in DiPO. Only the system-UID launcher can supply a rendering surface. */
+/** Lives in DiPO. Authorizes a stock launcher or a certificate-pinned ccNC companion, never both. */
 public final class Bridge {
     private static Video video;
+    private static volatile Context callerContext;
     private static IBinder owner;
     private static int serial;
     private static boolean showing;
@@ -26,21 +28,36 @@ public final class Bridge {
         public void binderDied() { synchronized (Bridge.class) {
             if (owner != null && !owner.isBinderAlive()) {
                 owner=null; surface=null; showing=false; if (video != null) video.target(null,0,0);
+                widgetStatus("disconnected");
             }
         }}
     };
 
     private static final Binder service = new Binder() {
         @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
-            if (Binder.getCallingUid() != 1000 || (code != 1 && code != 2)) return false;
+            if ((code != 1 && code != 2 && (code != 3 || !CcncAccess.widgetMode())) || !CcncAccess.allowed(callerContext, Binder.getCallingUid())) return false;
             data.enforceInterface(HomeSurface.TOKEN);
+            if (code == 3) {
+                if (!CcncAccess.widgetMode() || callerContext == null) return false;
+                // Fixed OEM shortcut only, using DiPO's identity rather than escalating arbitrary app intents.
+                long identity=Binder.clearCallingIdentity();
+                try {
+                    callerContext.sendBroadcast(new Intent("com.hkmc.intent.action.DIPO_CUSTOM_SHORTCUT")
+                            .setPackage("com.daudio.app.dipo").putExtra("CarPlayMode",1));
+                    if (reply != null) reply.writeInt(1);
+                    return true;
+                } catch (SecurityException denied) { return false; }
+                finally { Binder.restoreCallingIdentity(identity); }
+            }
             synchronized (Bridge.class) {
                 if (code == 2) {
                     if (owner != null && data.readStrongBinder() == owner) {
                         notifyVisible(false);
                         if (owner != null) owner.unlinkToDeath(death,0);
                         owner=null; surface=null; showing=false; video.target(null,0,0);
+                        widgetStatus("disconnected");
                     }
+                    if (reply != null) reply.writeInt(1);
                     return true;
                 }
                 int nextSerial=data.readInt(); IBinder next=data.readStrongBinder();
@@ -64,12 +81,16 @@ public final class Bridge {
                 }
                 owner=next; serial=nextSerial; showing=false; Bridge.surface=surface;
                 video.target(surface,width,height);
+                widgetStatus("surface-sent");
+                // The companion uses a synchronous acknowledgement; the stock launcher remains one-way.
+                if (reply != null) reply.writeInt(1);
             }
             return true;
         }
     };
 
     public static synchronized void boot(Context context) {
+        callerContext=context;
         if (loaded) return;
         boolean first = video == null;
         if (first) {
@@ -153,13 +174,19 @@ public final class Bridge {
         try {
             data.writeInterfaceToken(HomeSurface.TOKEN); data.writeInt(serial); data.writeInt(value ? 1 : 0);
             owner.transact(code,data,null,IBinder.FLAG_ONEWAY); showing=value;
+            widgetStatus(value ? "visible" : "hidden");
         } catch (RemoteException e) {
             owner.unlinkToDeath(death,0);
             owner=null; surface=null; showing=false;
             if (video != null) video.target(null,0,0);
+            widgetStatus("disconnected");
         }
         finally { data.recycle(); }
     }
+    private static void widgetStatus(String value) {
+        if (CcncAccess.widgetMode()) status("sys.ehr.home",value);
+    }
+
     static void failure(String where, Throwable error) { Log.e("HomeRoutes",where+" failed",error); }
     static void startupFailure(String where, Throwable error) {
         failure(where,error);
